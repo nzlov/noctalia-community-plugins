@@ -6,9 +6,16 @@
 local SYSTEM_NAMESPACE = "noctalia-drive-health"
 local SYSTEM_LIBEXEC = "/usr/local/libexec/" .. SYSTEM_NAMESPACE
 local RAW_CACHE = "/run/" .. SYSTEM_NAMESPACE .. "/raw.json"
-local CACHE_MAX_AGE_SECONDS = 180
+-- The root collector performs full SMART reads every 15 minutes. The desktop
+-- service refreshes lsblk and sysfs temperatures between those runs, so allow
+-- a little scheduler slack before falling back to an expensive direct read.
+local CACHE_MAX_AGE_SECONDS = 1200
+local SYSTEM_TIMER_DROPIN_DIR = "/etc/systemd/system/" .. SYSTEM_NAMESPACE .. ".timer.d"
+local SYSTEM_TIMER_BASE = "/etc/systemd/system/" .. SYSTEM_NAMESPACE .. ".timer"
+local LSBLK_INVENTORY_COMMAND = "lsblk --json --bytes --paths --output "
+  .. "NAME,KNAME,PATH,PKNAME,TYPE,TRAN,ROTA,RM,HOTPLUG,SIZE,LOG-SEC,PHY-SEC,MODEL,SERIAL,FSTYPE,FSSIZE,FSUSED,FSAVAIL,MOUNTPOINTS"
 local NVME_DATA_UNIT_BYTES = 512000
-local EXPECTED_COLLECTOR_VERSION = "2.0.0"
+local EXPECTED_COLLECTOR_VERSION = "2.0.1"
 local PREFERENCES_FILE = "drive-preferences.json"
 
 local collecting = false
@@ -48,14 +55,30 @@ local DEPENDENCIES = {
 }
 
 local PACKAGE_MANAGERS = {
-  { command = "pacman", id = "pacman", label = "pacman", prefix = "sudo pacman -S --needed " },
-  { command = "apt-get", id = "apt", label = "APT", prefix = "sudo apt-get install " },
-  { command = "dnf", id = "dnf", label = "DNF", prefix = "sudo dnf install " },
-  { command = "zypper", id = "zypper", label = "Zypper", prefix = "sudo zypper install " },
-  { command = "apk", id = "apk", label = "APK", prefix = "sudo apk add " },
-  { command = "xbps-install", id = "xbps", label = "XBPS", prefix = "sudo xbps-install -S " },
-  { command = "emerge", id = "emerge", label = "Portage", prefix = "sudo emerge --ask " },
+  { command = "pacman", id = "pacman", label = "pacman", prefix = "pkexec pacman -S --needed --noconfirm " },
+  { command = "apt-get", id = "apt", label = "APT", prefix = "pkexec apt-get install --yes " },
+  { command = "dnf", id = "dnf", label = "DNF", prefix = "pkexec dnf install --assumeyes " },
+  { command = "zypper", id = "zypper", label = "Zypper", prefix = "pkexec zypper --non-interactive install " },
+  { command = "apk", id = "apk", label = "APK", prefix = "pkexec apk add " },
+  { command = "xbps-install", id = "xbps", label = "XBPS", prefix = "pkexec xbps-install -S -y " },
+  { command = "emerge", id = "emerge", label = "Portage", prefix = "pkexec emerge --ask=n " },
 }
+
+local function isNixos()
+  local osRelease = noctalia.readFile("/etc/os-release")
+  if type(osRelease) == "string" and osRelease:find("ID=nixos", 1, true) ~= nil then
+    return true
+  end
+  return noctalia.fileExists("/etc/NIXOS")
+end
+
+local function cacheFilePresent()
+  local info = noctalia.fileInfo(RAW_CACHE)
+  if type(info) == "table" and not info.isDir then
+    return true
+  end
+  return noctalia.fileExists(RAW_CACHE)
+end
 
 local function shellQuote(value)
   return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
@@ -63,6 +86,103 @@ end
 
 local function systemCollectorEnabled()
   return noctalia.getConfig("system_collector_enabled") == true
+end
+
+local function fullSmartRefreshMinutes()
+  local configured = tonumber(noctalia.getConfig("full_smart_refresh_minutes")) or 15
+  return math.max(1, math.min(1440, math.floor(configured)))
+end
+
+local function listDirectory(path)
+  local entries = noctalia.listDir(path)
+  return type(entries) == "table" and entries or {}
+end
+
+local function parseTimerIntervalMinutes(content)
+  if type(content) ~= "string" or content == "" then
+    return nil
+  end
+  local lastValue = nil
+  for line in content:gmatch("[^\r\n]+") do
+    local key, val = line:match("^%s*([%w_]+)%s*=%s*(.*)$")
+    if key == "OnUnitActiveSec" then
+      val = val:match("^%s*(.-)%s*$")
+      if val ~= "" then
+        lastValue = val
+      else
+        lastValue = nil
+      end
+    end
+  end
+  if lastValue == nil or lastValue == "" then
+    return nil
+  end
+
+  local totalSeconds = 0
+  local matchedAny = false
+  for numStr, unit in lastValue:gmatch("([%d%.]+)%s*([%a]*)") do
+    local n = tonumber(numStr)
+    if n ~= nil and n > 0 then
+      matchedAny = true
+      local u = unit:lower()
+      if u == "" or u == "s" or u == "sec" or u == "second" or u == "seconds" then
+        totalSeconds = totalSeconds + n
+      elseif u == "m" or u == "min" or u == "minute" or u == "minutes" then
+        totalSeconds = totalSeconds + (n * 60)
+      elseif u == "h" or u == "hr" or u == "hour" or u == "hours" then
+        totalSeconds = totalSeconds + (n * 3600)
+      elseif u == "d" or u == "day" or u == "days" then
+        totalSeconds = totalSeconds + (n * 86400)
+      elseif u == "w" or u == "week" or u == "weeks" then
+        totalSeconds = totalSeconds + (n * 604800)
+      end
+    end
+  end
+
+  if matchedAny and totalSeconds > 0 then
+    local minutes = math.floor(totalSeconds / 60)
+    return math.max(1, math.min(1440, minutes))
+  end
+  return nil
+end
+
+local function appliedSmartRefreshMinutes()
+  -- If timer drop-ins exist, systemd applies all *.conf files in lexicographical order.
+  local dropins = listDirectory(SYSTEM_TIMER_DROPIN_DIR)
+  local confFiles = {}
+  for _, entry in ipairs(dropins) do
+    local name = type(entry) == "table" and entry.name or entry
+    if type(name) == "string" and name:match("%.conf$") then
+      table.insert(confFiles, name)
+    end
+  end
+
+  if #confFiles > 0 then
+    table.sort(confFiles)
+    local dropinParsed = nil
+    for _, name in ipairs(confFiles) do
+      local path = SYSTEM_TIMER_DROPIN_DIR .. "/" .. name
+      local content = noctalia.readFile(path)
+      local parsed = parseTimerIntervalMinutes(content)
+      if parsed ~= nil then
+        dropinParsed = parsed
+      elseif content ~= nil and content:match("OnUnitActiveSec%s*=") then
+        -- A drop-in explicitly reset OnUnitActiveSec without defining a valid interval.
+        dropinParsed = nil
+      end
+    end
+    if dropinParsed ~= nil then
+      return dropinParsed
+    end
+  end
+
+  local base = noctalia.readFile(SYSTEM_TIMER_BASE)
+  local baseParsed = parseTimerIntervalMinutes(base)
+  if baseParsed ~= nil then
+    return baseParsed
+  end
+
+  return 15
 end
 
 local function numeric(value)
@@ -121,11 +241,6 @@ end
 local function deviceBasename(value)
   local normalized = tostring(value or ""):gsub("/+$", "")
   return normalized:match("([^/]+)$") or ""
-end
-
-local function listDirectory(path)
-  local entries = noctalia.listDir(path)
-  return type(entries) == "table" and entries or {}
 end
 
 local function readTemperatureFile(path)
@@ -710,12 +825,29 @@ end
 local function systemCollectorState(raw, source)
   local pluginDirectory = noctalia.pluginDir()
   local enabled = systemCollectorEnabled()
+  local isNixosSystem = isNixos()
   local installed = noctalia.fileExists(SYSTEM_LIBEXEC .. "/collect_raw.sh")
+    or (isNixosSystem and cacheFilePresent())
+  local pkexecAvailable = noctalia.commandExists("pkexec")
   local reportedVersion = type(raw) == "table" and tostring(raw.collector_version or "") or ""
   local version = source == "system-cache" and reportedVersion or ""
+  local refreshMinutes = fullSmartRefreshMinutes()
+  local appliedMinutes = appliedSmartRefreshMinutes()
+  local intervalScript = SYSTEM_LIBEXEC .. "/set-collector-interval.sh"
+  local manageScript = SYSTEM_LIBEXEC .. "/manage-collector.sh"
+  local uninstallScript = SYSTEM_LIBEXEC .. "/uninstall-collector.sh"
+  local installScript = pluginDirectory ~= nil
+    and pluginDirectory .. "/packaging/install-system-collector.sh" or nil
+  local sourceUninstallScript = pluginDirectory ~= nil
+    and pluginDirectory .. "/packaging/uninstall-system-collector.sh" or nil
   local status
   if not enabled then
     status = "disabled"
+  elseif installed and not isNixosSystem and not noctalia.fileExists(manageScript) then
+    -- Older collectors did not include the fixed, root-owned lifecycle helper;
+    -- a declarative NixOS collector never installs it.
+    -- Ask for an upgrade rather than falling back to a shell or terminal.
+    status = "upgrade-required"
   elseif source == "system-cache" and version == EXPECTED_COLLECTOR_VERSION then
     status = "healthy"
   elseif source == "system-cache" and version ~= EXPECTED_COLLECTOR_VERSION then
@@ -725,26 +857,32 @@ local function systemCollectorState(raw, source)
   else
     status = "not-installed"
   end
+  local installCommand = not isNixosSystem and installScript ~= nil and pkexecAvailable
+      and "pkexec bash " .. shellQuote(installScript) .. " --interval-minutes " .. tostring(refreshMinutes) or nil
   return {
     enabled = enabled,
     installed = installed,
     status = status,
     version = version ~= "" and version or nil,
     expected_version = EXPECTED_COLLECTOR_VERSION,
+    smart_refresh_minutes = refreshMinutes,
+    applied_smart_refresh_minutes = appliedMinutes,
     helper_installed = noctalia.fileExists(SYSTEM_LIBEXEC .. "/smart-action.sh"),
     helper_available = enabled
       and noctalia.fileExists(SYSTEM_LIBEXEC .. "/smart-action.sh"),
-    authorization_available = noctalia.commandExists("pkexec"),
-    install_command = pluginDirectory ~= nil and "sudo "
-      .. shellQuote(pluginDirectory .. "/packaging/install-system-collector.sh") or nil,
-    uninstall_command = pluginDirectory ~= nil and "sudo "
-      .. shellQuote(pluginDirectory .. "/packaging/uninstall-system-collector.sh") or nil,
-    enable_command = installed and noctalia.commandExists("systemctl")
-      and "sudo systemctl enable --now " .. SYSTEM_NAMESPACE .. ".timer"
-        .. " && sudo systemctl start " .. SYSTEM_NAMESPACE .. ".service" or nil,
-    disable_command = installed and noctalia.commandExists("systemctl")
-      and "sudo systemctl disable --now " .. SYSTEM_NAMESPACE .. ".timer"
-        .. " && sudo systemctl stop " .. SYSTEM_NAMESPACE .. ".service" or nil,
+    authorization_available = pkexecAvailable,
+    is_nixos = isNixosSystem,
+    nixos_hint = isNixosSystem and noctalia.tr("collector.nixos_hint") or nil,
+    install_command = installCommand,
+    uninstall_command = pkexecAvailable and ((noctalia.fileExists(uninstallScript)
+      and "pkexec " .. shellQuote(uninstallScript))
+      or (sourceUninstallScript ~= nil and "pkexec " .. shellQuote(sourceUninstallScript))) or nil,
+    enable_command = installed and noctalia.fileExists(manageScript) and pkexecAvailable
+      and "pkexec " .. shellQuote(manageScript) .. " start" or nil,
+    disable_command = installed and noctalia.fileExists(manageScript) and pkexecAvailable
+      and "pkexec " .. shellQuote(manageScript) .. " pause" or nil,
+    interval_command = installed and noctalia.fileExists(intervalScript) and pkexecAvailable
+      and "pkexec " .. shellQuote(intervalScript) .. " " .. tostring(refreshMinutes) or nil,
   }
 end
 
@@ -787,10 +925,15 @@ local function normalizeRaw(raw, source)
       if not smartAvailable then
         values.smart_completeness = "unavailable"
       end
-      if values.temperature_c == nil then
-        values.temperature_c = sysfsTemperature(device)
-      end
-      if values.hotspot_temperature_c == nil then
+      -- sysfs provides a lightweight, non-waking temperature update. Prefer
+      -- it when available so the bar and temperature alerts remain current
+      -- between the 15-minute full SMART snapshots.
+      local liveTemperature = sysfsTemperature(device)
+      if liveTemperature ~= nil then
+        values.temperature_c = liveTemperature
+        values.hotspot_temperature_c = liveTemperature
+        values.temperature_source = "sysfs"
+      elseif values.hotspot_temperature_c == nil then
         values.hotspot_temperature_c = values.temperature_c
       end
       local used, available, usagePercent, mountPoints = mountedUsage(block)
@@ -962,8 +1105,9 @@ local function checkDependencies()
     end
   end
   table.sort(signatureParts)
+  local nixos = isNixos()
   local installCommand = nil
-  if manager ~= nil and #packages > 0 and noctalia.commandExists("sudo") then
+  if not nixos and manager ~= nil and #packages > 0 and noctalia.commandExists("pkexec") then
     installCommand = manager.prefix .. table.concat(packages, " ")
   end
   local signature = table.concat(signatureParts, ",")
@@ -983,6 +1127,8 @@ local function checkDependencies()
     install_command = installCommand,
     can_install = installCommand ~= nil,
     checking = dependencyProbe.running,
+    is_nixos = nixos,
+    nixos_hint = nixos and #missing > 0 and noctalia.tr("dependencies.nixos_hint") or nil,
   }
 end
 
@@ -992,7 +1138,8 @@ local function freshJson(path)
     return nil
   end
   local age = os.time() - tonumber(info.mtime)
-  if age < 0 or age > CACHE_MAX_AGE_SECONDS then
+  local maxAge = math.max(CACHE_MAX_AGE_SECONDS, (appliedSmartRefreshMinutes() * 60) + 300)
+  if age < 0 or age > maxAge then
     return nil
   end
   local encoded = noctalia.readFile(path)
@@ -1032,6 +1179,43 @@ local function publish(snapshot, dependencies)
   noctalia.state.set("collector_snapshot", snapshot)
 end
 
+local function refreshSystemCacheInventory(rawCache, dependencies)
+  collecting = true
+  local current = noctalia.state.get("collector_snapshot") or {}
+  current.collecting = true
+  current.dependencies = dependencies
+  noctalia.state.set("collector_snapshot", current)
+
+  local launched = noctalia.runAsync(LSBLK_INVENTORY_COMMAND, function(result)
+    collecting = false
+    local resolvedDependencies = checkDependencies()
+    local inventory = result.exitCode == 0 and not result.timedOut
+      and noctalia.json.decode(result.stdout or "") or nil
+    if type(inventory) == "table" and type(inventory.blockdevices) == "table" then
+      rawCache.lsblk = inventory
+    end
+
+    -- A failed lightweight inventory refresh must not discard a healthy SMART
+    -- cache. It simply leaves connection and mount information at its last
+    -- known values until the next refresh.
+    local snapshot, normalizeError = normalizeRaw(rawCache, "system-cache")
+    if snapshot == nil then
+      publishError(tostring(normalizeError or "SMART normalization failed."), resolvedDependencies)
+      return
+    end
+    publish(snapshot, resolvedDependencies)
+  end, 15000)
+  if not launched then
+    collecting = false
+    local snapshot, normalizeError = normalizeRaw(rawCache, "system-cache")
+    if snapshot == nil then
+      publishError(tostring(normalizeError or "SMART normalization failed."), dependencies)
+    else
+      publish(snapshot, dependencies)
+    end
+  end
+end
+
 local function collect()
   if collecting then
     return
@@ -1047,7 +1231,7 @@ local function collect()
     if type(rawCache) == "table" and tonumber(rawCache.schema) == 2 then
       local snapshot, normalizeError = normalizeRaw(rawCache, "system-cache")
       if snapshot ~= nil then
-        publish(snapshot, dependencies)
+        refreshSystemCacheInventory(rawCache, dependencies)
         return
       end
       noctalia.log("Raw SMART cache rejected: " .. tostring(normalizeError))
@@ -1133,6 +1317,100 @@ function onConfigChanged()
   local seconds = tonumber(noctalia.getConfig("refresh_seconds")) or 30
   noctalia.setUpdateInterval(math.max(15, math.min(300, seconds)) * 1000)
   collect()
+end
+
+local function lifecycleActionError(result)
+  if result.timedOut == true then
+    return noctalia.tr("privileged_action.timeout")
+  end
+  if tonumber(result.exitCode) == 126 then
+    return noctalia.tr("privileged_action.cancelled")
+  end
+  local detail = noctalia.string.trim(tostring(result.stderr or ""))
+  if detail == "" then detail = noctalia.string.trim(tostring(result.stdout or "")) end
+  if #detail > 240 then detail = detail:sub(1, 237) .. "..." end
+  return detail ~= "" and detail or noctalia.tr("privileged_action.command_failed")
+end
+
+local function notifyLifecycleFailure(action, detail)
+  noctalia.log("Drive Health could not " .. action .. ": " .. detail)
+  noctalia.notifyError(noctalia.tr("collector.title"), noctalia.tr("privileged_action.failed", {
+    action = action,
+    error = detail,
+  }))
+end
+
+local function launchLifecycleAction(command, action, observeResult)
+  if not noctalia.commandExists("pkexec") then
+    notifyLifecycleFailure(action, noctalia.tr("collector.authorization_required"))
+    return
+  end
+
+  local launched
+  if observeResult then
+    launched = noctalia.runAsync(command, function(result)
+      if result.timedOut == true or tonumber(result.exitCode) ~= 0 then
+        notifyLifecycleFailure(action, lifecycleActionError(result))
+      end
+    end, 120000)
+  else
+    -- onExit destroys this VM as soon as the callback returns. Launch without
+    -- a completion callback so the authorization request survives teardown.
+    launched = noctalia.runAsync(command)
+  end
+  if not launched then
+    notifyLifecycleFailure(action, noctalia.tr("privileged_action.launch_failed"))
+  end
+end
+
+local function legacyUninstallCommand()
+  -- Older collector installations did not copy an uninstaller into libexec.
+  -- Keep this fallback independent of plugin files because those are removed
+  -- immediately after an uninstall hook returns.
+  local serviceName = SYSTEM_NAMESPACE
+  local cleanup = "systemctl disable --now " .. serviceName .. ".timer 2>/dev/null || true; "
+    .. "systemctl stop " .. serviceName .. ".service 2>/dev/null || true; "
+    .. "rm -f /etc/systemd/system/" .. serviceName .. ".service "
+    .. "/etc/systemd/system/" .. serviceName .. ".timer; "
+    .. "rm -rf /etc/systemd/system/" .. serviceName .. ".timer.d "
+    .. "/usr/local/libexec/" .. serviceName .. " /run/" .. serviceName .. "; "
+    .. "systemctl daemon-reload; "
+    .. "systemctl reset-failed " .. serviceName .. ".service 2>/dev/null || true"
+  return "pkexec /bin/sh -c " .. shellQuote(cleanup)
+end
+
+function onEnable()
+  local manageScript = SYSTEM_LIBEXEC .. "/manage-collector.sh"
+  if systemCollectorEnabled() and noctalia.fileExists(manageScript) then
+    launchLifecycleAction(
+      "pkexec " .. shellQuote(manageScript) .. " start",
+      noctalia.tr("collector.action_start"),
+      true
+    )
+  end
+end
+
+function onExit(_signal, reason)
+  if reason == "disable" then
+    local manageScript = SYSTEM_LIBEXEC .. "/manage-collector.sh"
+    if noctalia.fileExists(manageScript) then
+      launchLifecycleAction(
+        "pkexec " .. shellQuote(manageScript) .. " pause",
+        noctalia.tr("collector.action_pause"),
+        false
+      )
+    end
+  elseif reason == "uninstall" then
+    local installedCollector = SYSTEM_LIBEXEC .. "/collect_raw.sh"
+    if not noctalia.fileExists(installedCollector) then
+      return
+    end
+    local uninstallScript = SYSTEM_LIBEXEC .. "/uninstall-collector.sh"
+    local command = noctalia.fileExists(uninstallScript)
+      and "pkexec " .. shellQuote(uninstallScript)
+      or legacyUninstallCommand()
+    launchLifecycleAction(command, noctalia.tr("collector.action_remove"), false)
+  end
 end
 
 function onIpc(event, _payload)

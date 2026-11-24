@@ -37,6 +37,7 @@ end
 local branch = cfg("branch")
 local updateCheckInterval = cfg("update_check_interval")
 local updateCheckDurationThreshold = cfg("update_check_duration_threshold")
+local generationsCheckInterval = cfg("generation_check_interval")
 local systemStatsCheckInterval = cfg("system_stats_check_interval")
 local systemStatsCheckDurationThreshold = cfg("system_stats_check_duration_threshold")
 local stateDir = noctalia.pluginDataDir() or "/tmp/nix-monitor"
@@ -68,6 +69,7 @@ setState("isRemoteCheckRunning", false)
 setState("isUpdateAvailable", false)
 setState("lastGenerationsCheckTime", 0)
 setState("isSystemStatsCheckRunning", false)
+setState("systemStatsCheckHasBeenPerformed", false)
 setState("lastSystemStatsCheckTime", os.time())
 setState("lastSystemStatsCheckRunTime", os.time())
 setState("hasHomeManager", noctalia.commandExists("home-manager"))
@@ -167,11 +169,22 @@ function checkGenerations()
 end
 
 -- System stats check
-function checkSystemStats()
+function checkSystemStats(force)
 	if getState("isSystemStatsCheckRunning") then
 		return
 	end
 
+	if cfg("system_stats_check_mode") == "off" then
+		return
+	end
+
+	if cfg("system_stats_check_mode") == "on_start" and getState("systemStatsCheckHasBeenPerformed") and not force then
+		return
+	end
+
+	setState("storeSize", "•••")
+	setState("closureSize", "•••")
+	setState("systemStatsCheckHasBeenPerformed", true)
 	setState("isSystemStatsCheckRunning", true)
 	setState("lastSystemStatsCheckRunTime", os.time())
 
@@ -216,7 +229,12 @@ end
 -- Init
 checkLocalHash()
 checkRemoteHash(10)
-checkSystemStats()
+if cfg("system_stats_check_mode") ~= "off" then
+	checkSystemStats()
+else
+	setState("storeSize", "n/a")
+	setState("closureSize", "n/a")
+end
 
 -- Command watcher
 watchState("command", function(command)
@@ -225,7 +243,7 @@ watchState("command", function(command)
 		cancelRemoteCheck()
 		checkRemoteHash()
 		checkGenerations()
-		checkSystemStats()
+		checkSystemStats(true)
 	end
 
 	if command == "cancel" then
@@ -275,7 +293,7 @@ function update()
 	end
 
 	-- Generations check
-	if (os.time() - getState("lastGenerationsCheckTime")) >= 10 then
+	if (os.time() - getState("lastGenerationsCheckTime")) >= 60 * generationsCheckInterval then
 		checkGenerations()
 	end
 

@@ -1,7 +1,7 @@
 --!nonstrict
 -- Lyrics — headless service.
--- Polls MPRIS metadata via playerctl, fetches lyrics from NetEase Cloud Music
--- via /api endpoints, publishes state. No polling delay.
+-- Polls MPRIS metadata via playerctl, fetches lyrics from bounded sources,
+-- and publishes state.
 
 local updateIntervalMs = 100
 noctalia.setUpdateInterval(updateIntervalMs)
@@ -9,29 +9,65 @@ noctalia.setUpdateInterval(updateIntervalMs)
 local cache = {}
 local coverCache = {}
 local sourceCoverCache = {}
+local candidateCache = {}
+local selectedCandidateCache = {}
+local selectedCandidateSourceCache = {}
+local appliedFormatCache = {}
+local appliedSyncCache = {}
 local lastTrackKey = ""
 local inFlight = nil
+local lyricsLoading = false
+local retryRemainingMs = 0
+local retryFailures = 0
+local retryTrackKey = ""
+local emptyPollCount = 0
+local emptyTrackCount = 0
+noctalia.state.set("lyrics_loading", false)
 local fetchGeneration = 0
 local pollInFlight = false
 local coverInFlight = nil
 local coverFetchGeneration = 0
 local maxCoverFiles = 80
 local pluginDir = noctalia.pluginDir() or "/tmp"
-local cacheDir = pluginDir .. "/.cache"
+local dataDir = assert(noctalia.pluginDataDir())
+local cacheDir = dataDir .. "/cache"
 noctalia.mkdirAll(cacheDir)
+local offsetPath = dataDir .. "/lyrics-offsets.json"
+local trackOffsets = {}
+local savedOffsets = noctalia.readFile(offsetPath)
+if savedOffsets then
+  local decodedOffsets = noctalia.json.decode(savedOffsets)
+  if type(decodedOffsets) == "table" then
+    for key, value in pairs(decodedOffsets) do
+      local offset = tonumber(value)
+      if type(key) == "string" and offset and offset == offset and math.abs(offset) <= 2147483647 then
+        trackOffsets[key] = math.floor(offset)
+      end
+    end
+  end
+end
 local requestDir = cacheDir .. "/requests"
 noctalia.mkdirAll(requestDir)
 local krcTmp = cacheDir .. "/krc.tmp"
 local lyricsSource = noctalia.getConfig("lyrics_source") or "auto"
 local lyricsSources = noctalia.getConfig("lyrics_sources") or {
-  "lrclib", "netease", "splayer", "qqmusic", "kugou", "qishui", "apple_music", "spotify", "musixmatch"
+  "splayer_next", "netease", "lrclib", "splayer", "qqmusic", "kugou", "qishui", "apple_music", "spotify"
 }
+local candidateMode = noctalia.getConfig("candidate_mode") or "choose"
+
+local formatPriority = {}
+local sourceFormatPriority = {}
+local autoSourceRouting = true
 local customUrl = noctalia.getConfig("custom_url") or ""
 local customJsonField = noctalia.getConfig("custom_json_field") or "syncedLyrics"
 local pollIntervalMs = tonumber(noctalia.getConfig("poll_interval_ms")) or 500
 local lyricsOffsetMs = tonumber(noctalia.getConfig("lyrics_offset_ms")) or 0
-local displayMode = noctalia.getConfig("display_mode") or "toggle"
+local currentLyricsOffsetMs = 0
+local lyricsStatus = "idle"
+noctalia.state.set("lyrics_status", lyricsStatus)
+noctalia.state.set("lyrics_offset_ms", currentLyricsOffsetMs)
 local credentialSignature = ""
+local offlineMode = noctalia.getSetting("shell.offline_mode") == true
 local currentTrack = nil
 local currentEmbeddedLyrics = ""
 local currentPlayerInstance = ""
@@ -62,8 +98,86 @@ local playerAllowlist = normalizePatterns(noctalia.getConfig("player_allowlist")
 local playerBlocklist = normalizePatterns(noctalia.getConfig("player_blocklist"))
 
 local function trackKey(track)
+  local durationSeconds = math.floor((tonumber(track.duration) or 0) / 1000000)
   return (track.playerInstance or "") .. "|" .. (track.trackId or "") .. "|"
-    .. track.title .. "|" .. track.artist .. "|" .. track.album
+    .. (track.title or "") .. "|" .. (track.artist or "") .. "|" .. (track.album or "")
+    .. "|" .. tostring(durationSeconds)
+end
+
+local function trackOffsetKey(track)
+  if type(track) ~= "table" then return "" end
+  local durationSeconds = math.floor((tonumber(track.duration) or 0) / 1000000)
+  local url = tostring(track.mediaUrl or "")
+  if url ~= "" then return "url|" .. url end
+  -- Some MPRIS players assign a new track ID for every playback.
+  return noctalia.json.encode({ tostring(track.title or ""), tostring(track.artist or ""),
+    tostring(track.album or ""), durationSeconds }) or ""
+end
+
+local function setLyricsStatus(status)
+  if status ~= "ready" and status ~= "loading" and status ~= "not_found"
+    and status ~= "error" and status ~= "dependency_missing" and status ~= "waiting" and status ~= "offline" then
+    status = "idle"
+  end
+  if lyricsStatus ~= status then
+    lyricsStatus = status
+    noctalia.state.set("lyrics_status", status)
+  end
+end
+
+local function publishLyrics(lines)
+  noctalia.state.set("lyrics", lines)
+  if type(lines) == "table" and #lines > 0 then setLyricsStatus("ready") end
+end
+
+local function persistTrackOffsets()
+  local encoded = noctalia.json.encode(trackOffsets)
+  if encoded then noctalia.writeFile(offsetPath, encoded) end
+end
+
+local function setCurrentTrackOffset(track)
+  currentLyricsOffsetMs = trackOffsets[trackOffsetKey(track)] or 0
+  noctalia.state.set("lyrics_offset_ms", currentLyricsOffsetMs)
+end
+
+local function saveTrackOffset(tk, offset)
+  if not tk or tk == "" or not currentTrack then return false end
+  offset = math.floor(tonumber(offset) or 0)
+  offset = math.max(-600000, math.min(600000, offset))
+  local key = trackOffsetKey(currentTrack)
+  if offset == 0 then trackOffsets[key] = nil else trackOffsets[key] = offset end
+  persistTrackOffsets()
+  if tk == lastTrackKey then
+    currentLyricsOffsetMs = offset
+    noctalia.state.set("lyrics_offset_ms", currentLyricsOffsetMs)
+    noctalia.state.set("position", (tonumber(currentTrack.position) or 0)
+      + (lyricsOffsetMs + currentLyricsOffsetMs) * 1000)
+  end
+  return true
+end
+
+local function publishCandidates(tk, loading, selectionError, pendingCandidateId)
+  noctalia.state.set("lyrics_candidate_state", {
+    track_key = tk or "",
+    candidates = candidateCache[tk] or {},
+    selected_id = selectedCandidateCache[tk],
+    selected_source = selectedCandidateSourceCache[tk] or "",
+    applied_format = appliedFormatCache[tk] or "",
+    applied_sync = appliedSyncCache[tk] or "",
+    loading = loading == true,
+    error = selectionError,
+    pending_id = pendingCandidateId,
+  })
+end
+
+local function setLyricsLoading(value)
+  if lyricsLoading == value then
+    if value then setLyricsStatus("loading") end
+    return
+  end
+  lyricsLoading = value
+  noctalia.state.set("lyrics_loading", value)
+  if value then setLyricsStatus("loading") end
 end
 
 local function patternMatches(value, pattern)
@@ -110,11 +224,20 @@ local function clearPlayerState()
   mprisCoverFailed = false
   lastTrackKey = ""
   inFlight = nil
+  retryRemainingMs = 0
+  retryFailures = 0
+  retryTrackKey = ""
+  emptyPollCount = 0
+  emptyTrackCount = 0
+  setLyricsLoading(false)
+  setLyricsStatus("idle")
+  setCurrentTrackOffset(nil)
   coverInFlight = nil
   noctalia.state.set("player_instance", nil)
   noctalia.state.set("player_name", nil)
   noctalia.state.set("track", nil)
   noctalia.state.set("lyrics", nil)
+  publishCandidates("")
   noctalia.state.set("cover", nil)
   noctalia.state.set("playing", false)
 end
@@ -277,25 +400,161 @@ local function credentialsFor(source)
     }
   elseif source == "splayer" then
     return { splayer_api_url = noctalia.getConfig("splayer_api_url") or "http://127.0.0.1:25884" }
+  elseif source == "splayer_next" then
+    return { splayer_next_api_url = noctalia.getConfig("splayer_next_api_url") or "http://127.0.0.1:14558" }
   end
   return {}
 end
 
+local function canonicalSource(source)
+  if source == "splayer-next" or source == "splayer next" then return "splayer_next" end
+  return source
+end
+
+-- Explicitly saved source lists are authoritative; routing may only reorder them.
 local function normalizedSources()
-  if lyricsSource ~= "auto" then return { lyricsSource } end
+  if lyricsSource ~= "auto" then return { canonicalSource(lyricsSource) } end
   local result = {}
   local seen = {}
   if type(lyricsSources) == "table" then
     for _, source in ipairs(lyricsSources) do
-      source = tostring(source):lower():gsub("^%s+", ""):gsub("%s+$", "")
+      source = canonicalSource(tostring(source):lower():gsub("^%s+", ""):gsub("%s+$", ""))
       if source ~= "" and not seen[source] then
         result[#result + 1] = source
         seen[source] = true
       end
     end
   end
-  if #result == 0 then result = { "lrclib", "netease" } end
   return result
+end
+
+local function needsEmbeddedLyrics()
+  if lyricsSource == "mpris" then return true end
+  if lyricsSource ~= "auto" then return false end
+  for _, source in ipairs(normalizedSources()) do
+    if source == "mpris" then return true end
+  end
+  return false
+end
+
+local function normalizeFormatPriority(value)
+  local result = {}
+  if type(value) ~= "table" then return result end
+  local seen = {}
+  for _, raw in ipairs(value) do
+    local name = tostring(raw):lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if name ~= "" and not seen[name] then
+      seen[name] = true
+      result[#result + 1] = name
+    end
+  end
+  return result
+end
+
+local function normalizeSourceFormatPriority(value)
+  local result = {}
+  if type(value) ~= "table" then return result end
+  for _, raw in ipairs(value) do
+    local source, formats = tostring(raw):match("^%s*([%w_%-]+)%s*=%s*(.+)$")
+    if source and formats then
+      local list = {}
+      for name in formats:gmatch("[^,%s]+") do
+        name = name:lower()
+        if name ~= "" then list[#list + 1] = name end
+      end
+      if #list > 0 then result[source:lower()] = list end
+    end
+  end
+  return result
+end
+
+local function listSignature(value)
+  return type(value) == "table" and table.concat(value, ",") or ""
+end
+
+local function mapSignature(value)
+  if type(value) ~= "table" then return "" end
+  local keys = {}
+  for key in pairs(value) do keys[#keys + 1] = tostring(key) end
+  table.sort(keys)
+  local parts = {}
+  for _, key in ipairs(keys) do
+    parts[#parts + 1] = key .. "=" .. listSignature(value[key])
+  end
+  return table.concat(parts, ";")
+end
+
+-- Map the player or media URL to the source that can actually provide
+-- word-level lyrics for it. This only reorders requests; it never adds one.
+local function preferredSource(track)
+  if not autoSourceRouting or lyricsSource ~= "auto" or type(track) ~= "table" then return nil end
+  local url = tostring(track.mediaUrl or ""):lower()
+  local player = (tostring(track.playerName or "") .. " " .. tostring(track.playerInstance or "")):lower()
+  if url:find("music.163.com", 1, true) or url:find("orpheus://", 1, true)
+    or player:find("netease", 1, true) or player:find("网易云", 1, true) then
+    return "netease"
+  end
+  if url:find("y.qq.com", 1, true) or url:find("qqmusic", 1, true)
+    or player:find("qqmusic", 1, true) or player:find("qq音乐", 1, true) then
+    return "qqmusic"
+  end
+  if url:find("kugou", 1, true) or player:find("kugou", 1, true)
+    or player:find("酷狗", 1, true) or player:find("moekoe", 1, true) then
+    return "kugou"
+  end
+  if player:find("splayer-next", 1, true) or player:find("splayer next", 1, true)
+    or player:find("splayer_next", 1, true) then
+    return "splayer_next"
+  end
+  if player:find("splayer", 1, true) then return "splayer" end
+  if player:find("spotify", 1, true) then return "spotify" end
+  return nil
+end
+
+local function routedSources(track)
+  local sources = normalizedSources()
+  local preferred = preferredSource(track)
+  if not preferred or #sources == 0 then return sources end
+  local hasPreferred = false
+  for _, source in ipairs(sources) do
+    if source == preferred then hasPreferred = true; break end
+  end
+  if not hasPreferred then return sources end
+  local result = { preferred }
+  for _, source in ipairs(sources) do
+    if source ~= preferred then result[#result + 1] = source end
+  end
+  return result
+end
+
+formatPriority = normalizeFormatPriority(noctalia.getConfig("format_priority"))
+sourceFormatPriority = normalizeSourceFormatPriority(noctalia.getConfig("source_format_priority"))
+autoSourceRouting = noctalia.getConfig("auto_source_routing")
+if autoSourceRouting == nil then autoSourceRouting = true end
+
+local function splitMetadata(value, separator)
+  local fields = {}
+  local start = 1
+  while true do
+    local finish = value:find(separator, start, true)
+    if not finish then
+      fields[#fields + 1] = value:sub(start)
+      break
+    end
+    fields[#fields + 1] = value:sub(start, finish - 1)
+    start = finish + #separator
+  end
+  return fields
+end
+
+local function trimMetadataField(value)
+  if #value > 16384 then return "" end
+  return value:gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function normalizeMetadataField(value)
+  value = value:gsub("%c", " ")
+  return value:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
 end
 
 local function evictCache()
@@ -304,17 +563,31 @@ local function evictCache()
   if #keys > 30 then
     table.sort(keys)
     for i = 1, #keys - 30 do
-      cache[keys[i]] = nil
-      sourceCoverCache[keys[i]] = nil
+      local evicted = keys[i]
+      cache[evicted] = nil
+      sourceCoverCache[evicted] = nil
+      candidateCache[evicted] = nil
+      selectedCandidateCache[evicted] = nil
+      selectedCandidateSourceCache[evicted] = nil
+      appliedFormatCache[evicted] = nil
+      appliedSyncCache[evicted] = nil
     end
   end
 end
 
-local function fetchLyricsNetEase(track, embeddedLyrics)
+local function fetchLyricsNetEase(track, embeddedLyrics, requestedCandidateId, requestedCandidateSource)
   local tk = trackKey(track)
+  requestedCandidateId = tostring(requestedCandidateId or "")
+  local manualSelection = requestedCandidateId ~= ""
+  local candidateSource = tostring(requestedCandidateSource or "lrclib")
+  if retryTrackKey ~= tk then retryFailures = 0 end
+  retryTrackKey = tk
+  retryRemainingMs = 0
   fetchGeneration = fetchGeneration + 1
   local flight = tk .. "|" .. tostring(fetchGeneration)
   inFlight = flight
+  setLyricsLoading(true)
+  publishCandidates(tk, manualSelection, nil, manualSelection and requestedCandidateId or nil)
 
   local function tryFetch(query, fallback)
     local searchUrl = "https://music.163.com/api/search/get?type=1&s=" .. noctalia.string.urlEncode(query) .. "&limit=5"
@@ -393,7 +666,10 @@ local function fetchLyricsNetEase(track, embeddedLyrics)
             cache[tk] = parsed.lines
             evictCache()
             inFlight = nil
-            noctalia.state.set("lyrics", parsed.lines)
+            retryFailures = 0
+            retryRemainingMs = 0
+            publishLyrics(parsed.lines)
+            noctalia.state.set("lyrics_source_used", "netease")
             return
           end
           local lrc = (ldata.lrc and ldata.lrc.lyric) or ""
@@ -403,7 +679,10 @@ local function fetchLyricsNetEase(track, embeddedLyrics)
             cache[tk] = lyr
             evictCache()
             inFlight = nil
-            noctalia.state.set("lyrics", lyr)
+            retryFailures = 0
+            retryRemainingMs = 0
+            publishLyrics(lyr)
+            noctalia.state.set("lyrics_source_used", "netease")
           elseif fallback then
             fallback()
           else
@@ -425,7 +704,10 @@ local function fetchLyricsNetEase(track, embeddedLyrics)
       cache[tk] = lyrics
       evictCache()
       inFlight = nil
-      noctalia.state.set("lyrics", lyrics)
+      retryFailures = 0
+      retryRemainingMs = 0
+      publishLyrics(lyrics)
+      noctalia.state.set("lyrics_source_used", "netease")
     elseif fallback then
       fallback()
     else
@@ -445,7 +727,7 @@ local function fetchLyricsNetEase(track, embeddedLyrics)
     if parsed and parsed.type == "krc" and parsed.lines then
       cache[tk] = parsed.lines
       evictCache()
-      noctalia.state.set("lyrics", parsed.lines)
+      publishLyrics(parsed.lines)
       return true
     end
     if parsed and parsed.type == "lrc" and parsed.lrc and parsed.lrc ~= "" then
@@ -454,7 +736,7 @@ local function fetchLyricsNetEase(track, embeddedLyrics)
       if lyr then
         cache[tk] = lyr
         evictCache()
-        noctalia.state.set("lyrics", lyr)
+        publishLyrics(lyr)
         return true
       end
     end
@@ -478,13 +760,36 @@ local function fetchLyricsNetEase(track, embeddedLyrics)
     if not parsed then return false end
     cache[tk] = parsed
     evictCache()
-    noctalia.state.set("lyrics", parsed)
+    publishLyrics(parsed)
     return true
+  end
+
+  local function finishLookup(status)
+    inFlight = nil
+    setLyricsLoading(false)
+    setLyricsStatus(status)
+  end
+
+  if not manualSelection and lyricsSource == "auto" then
+    local url = tostring(track.mediaUrl or "")
+    local path = url:match("^file://(/.*)$") or url:match("^file://localhost(/.*)$")
+    if path then
+      path = path:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end)
+      local stem = path:match("^(.*/[^/]+)%.[^/%.]+$")
+      local sidecar = not path:find("\0", 1, true) and (stem or path) .. ".lrc" or nil
+      local info = sidecar and noctalia.fileInfo(sidecar)
+      if info and not info.isDir and info.size > 0 and info.size <= 262144
+        and applyText(noctalia.readFile(sidecar)) then
+        noctalia.state.set("lyrics_source_used", "sidecar")
+        finishLookup("ready")
+        return
+      end
+    end
   end
 
   local function fetchCustom(fallback)
     if customUrl == "" then
-      if fallback then fallback() else inFlight = nil; noctalia.state.set("lyrics", nil) end
+      if fallback then fallback() else finishLookup("error") end
       return
     end
 
@@ -507,10 +812,10 @@ local function fetchLyricsNetEase(track, embeddedLyrics)
         for part in customJsonField:gmatch("[^.]+") do
           decoded = type(decoded) == "table" and decoded[part] or nil
         end
-      if type(decoded) == "table" then
+        if type(decoded) == "table" and #decoded > 0 then
           cache[tk] = decoded
           evictCache()
-          noctalia.state.set("lyrics", decoded)
+          publishLyrics(decoded)
           noctalia.state.set("lyrics_source_used", "custom")
           inFlight = nil
           return
@@ -523,40 +828,105 @@ local function fetchLyricsNetEase(track, embeddedLyrics)
       elseif fallback then
         fallback()
       else
-        inFlight = nil
-        noctalia.state.set("lyrics", nil)
+        local status = tonumber(response.status) or 0
+        finishLookup((status >= 200 and status < 300 or status == 404) and "not_found" or "error")
       end
     end)
   end
 
-  if lyricsSource == "external" then
-    inFlight = nil
-    return
-  elseif lyricsSource == "mpris" then
-    if applyText(embeddedLyrics) then noctalia.state.set("lyrics_source_used", "mpris") end
-    inFlight = nil
-    return
-  elseif lyricsSource == "custom" then
-    fetchCustom(nil)
-    return
+  if not manualSelection then
+    if lyricsSource == "external" then
+      inFlight = nil
+      setLyricsLoading(false)
+      setLyricsStatus("waiting")
+      return
+    elseif lyricsSource == "mpris" then
+      if applyText(embeddedLyrics) then noctalia.state.set("lyrics_source_used", "mpris")
+      else setLyricsStatus("not_found") end
+      inFlight = nil
+      return
+    elseif lyricsSource == "custom" then
+      if noctalia.getSetting("shell.offline_mode") == true then finishLookup("offline")
+      else fetchCustom(nil) end
+      return
+    end
   end
 
   local requestPath = requestDir .. "/source_request_" .. tostring(fetchGeneration) .. ".json"
-  local sources = normalizedSources()
+  local sources = manualSelection and { candidateSource } or routedSources(track)
   local request = {
     track = track,
     options = {
       translation_language = noctalia.getConfig("translation_language") or "zh-Hans",
+      lyrics_candidate_id = manualSelection and requestedCandidateId or nil,
+      collect_candidates = candidateMode ~= "best",
+      format_priority = formatPriority,
+      source_format_priority = sourceFormatPriority,
     },
   }
+
+  local plainFallback = nil
+  local offlineSkipped = false
+  local dependencyMissing = false
+  local lookupError = false
+
+  local function applyResult(parsed, sourceName)
+    cache[tk] = parsed.lines
+    if candidateMode == "best" then
+      candidateCache[tk] = nil
+      selectedCandidateCache[tk] = nil
+      selectedCandidateSourceCache[tk] = nil
+    else
+      candidateCache[tk] = type(parsed.candidates) == "table" and parsed.candidates or {}
+      selectedCandidateCache[tk] = tostring(parsed.selected_candidate_id or "")
+      selectedCandidateSourceCache[tk] = selectedCandidateCache[tk] ~= ""
+        and tostring(parsed.source or sourceName) or ""
+    end
+    evictCache()
+    inFlight = nil
+    retryFailures = 0
+    retryRemainingMs = 0
+    local sync = type(parsed.sync) == "string" and parsed.sync or "plain"
+    local formatName = type(parsed.format) == "string" and parsed.format or "lrc"
+    appliedFormatCache[tk] = formatName
+    appliedSyncCache[tk] = sync
+    publishLyrics(parsed.lines)
+    noctalia.state.set("lyrics_source_used", parsed.source or sourceName)
+    publishCandidates(tk)
+    local coverage = tonumber(parsed.coverage) or 0
+    noctalia.log("lyrics source " .. tostring(parsed.source or sourceName) .. ": "
+      .. formatName .. " " .. sync .. " " .. tostring(#parsed.lines) .. " lines ("
+      .. tostring(math.floor(coverage * 100 + 0.5)) .. "%)")
+    if type(parsed.cover) == "string" and parsed.cover ~= "" then
+      sourceCoverCache[tk] = parsed.cover
+      maybeApplyCover(track, parsed.cover)
+    end
+  end
 
   local function trySource(index)
     if inFlight ~= flight then return end
     local source = sources[index]
     if not source then
       inFlight = nil
-      noctalia.state.set("lyrics", nil)
-      noctalia.state.set("lyrics_source_used", nil)
+      if manualSelection then
+        publishCandidates(tk, false, "selection_failed")
+        noctalia.log("lyrics candidate selection failed; falling back to the best match")
+        fetchLyricsNetEase(currentTrack, currentEmbeddedLyrics)
+      elseif plainFallback then
+        applyResult(plainFallback, plainFallback.source or "")
+      else
+        if not noctalia.state.get("lyrics") then noctalia.state.set("lyrics_source_used", nil) end
+        setLyricsLoading(false)
+        setLyricsStatus(dependencyMissing and "dependency_missing"
+          or (lookupError and "error" or (offlineSkipped and "offline" or "not_found")))
+        -- Preserve candidate state while the next lookup is pending so the
+        -- selector never loses its last actionable list.
+        publishCandidates(tk)
+        retryFailures = retryFailures + 1
+        retryRemainingMs = offlineSkipped and 0 or math.min(60000, 2000 * 2 ^ math.min(retryFailures - 1, 5))
+        noctalia.log("lyrics unavailable for " .. tostring(track.title) .. "; retrying in "
+          .. tostring(math.floor(retryRemainingMs / 1000)) .. "s")
+      end
       return
     end
     if source == "mpris" then
@@ -568,8 +938,18 @@ local function fetchLyricsNetEase(track, embeddedLyrics)
       end
       return
     end
+    if noctalia.getSetting("shell.offline_mode") == true then
+      offlineSkipped = true
+      trySource(index + 1)
+      return
+    end
     if source == "custom" then
       fetchCustom(function() trySource(index + 1) end)
+      return
+    end
+    if not noctalia.commandExists("python3") or not noctalia.commandExists("chmod") then
+      dependencyMissing = true
+      trySource(index + 1)
       return
     end
     request.source = source
@@ -584,6 +964,7 @@ local function fetchLyricsNetEase(track, embeddedLyrics)
     local secured = noctalia.runAsync("chmod 700 " .. shellQuote(requestDir), function(chmodResult)
       if inFlight ~= flight or tk ~= lastTrackKey then return end
       if chmodResult.exitCode ~= 0 or not noctalia.writeFile(requestPath, encoded) then
+        lookupError = true
         trySource(index + 1)
         return
       end
@@ -593,18 +974,35 @@ local function fetchLyricsNetEase(track, embeddedLyrics)
       local started = noctalia.runAsync(command, function(result)
         noctalia.removeFile(requestPath)
         if inFlight ~= flight or tk ~= lastTrackKey then return end
+        if result.exitCode ~= 0 then
+          lookupError = true
+          if tostring(result.stderr or ""):find("not found", 1, true) then dependencyMissing = true end
+          noctalia.log("lyrics source " .. source .. " process failed (exit "
+            .. tostring(result.exitCode) .. "); is python3 on PATH?")
+        end
         local parsed = noctalia.json.decode(result.stdout or "")
         if type(parsed) == "table" and parsed.type == "lyrics" and type(parsed.lines) == "table" and #parsed.lines > 0 then
-          cache[tk] = parsed.lines
-          evictCache()
-          inFlight = nil
-          noctalia.state.set("lyrics", parsed.lines)
-          noctalia.state.set("lyrics_source_used", parsed.source or source)
-          if type(parsed.cover) == "string" and parsed.cover ~= "" then
-            sourceCoverCache[tk] = parsed.cover
-            maybeApplyCover(track, parsed.cover)
+          -- Plain (untimed) lyrics are kept only as a last resort: continue to
+          -- the next source so a timed result is preferred. Word/line results
+          -- are accepted immediately, so no timing latency is added.
+          if parsed.sync == "plain" and sources[index + 1] and not manualSelection then
+            plainFallback = parsed
+            trySource(index + 1)
+            return
           end
+          applyResult(parsed, source)
         else
+          local diag = type(parsed) == "table" and type(parsed.diag) == "table"
+            and table.concat(parsed.diag, "; ") or ""
+          if diag:find("missing ssl module", 1, true) or diag:find("python3 on PATH", 1, true) then
+            dependencyMissing = true
+          elseif diag ~= "" and not diag:find("no match", 1, true)
+            and not diag:find("lyrics unavailable", 1, true)
+            and not diag:find("requested match unavailable", 1, true) then
+            lookupError = true
+          end
+          noctalia.log("lyrics source " .. source .. " unavailable"
+            .. (diag ~= "" and (": " .. diag) or ""))
           trySource(index + 1)
         end
       end, 30000)
@@ -744,25 +1142,49 @@ maybeApplyCover = function(track, artUrl)
 end
 
 local function poll()
-  if pollInFlight then return end
+  if pollInFlight or lyricsSource == "external" then return end
+  if not noctalia.commandExists("playerctl") or not noctalia.commandExists("timeout") then
+    clearPlayerState()
+    setLyricsStatus("dependency_missing")
+    return
+  end
   pollInFlight = true
-  local cmd = [[playerctl --all-players metadata --format $'{{playerInstance}}\x1f{{playerName}}\x1f{{lc(status)}}\x1f{{title}}\x1f{{artist}}\x1f{{album}}\x1f{{position}}\x1f{{mpris:length}}\x1f{{mpris:artUrl}}\x1f{{mpris:trackid}}\x1f{{xesam:url}}\x1f{{xesam:asText}}\x1e' 2>/dev/null]]
+  -- xesam:asText can contain an entire lyric file. Only request it when it
+  -- is configured as a lyric source; otherwise it needlessly inflates every
+  -- poll result and can exhaust the async callback CPU budget.
+  local embeddedFormat = needsEmbeddedLyrics() and "{{xesam:asText}}" or ""
+  local cmd = [[timeout 3s playerctl --all-players metadata --format "$(printf '{{playerInstance}}\037{{playerName}}\037{{lc(status)}}\037{{title}}\037{{artist}}\037{{album}}\037{{position}}\037{{mpris:length}}\037{{mpris:artUrl}}\037{{mpris:trackid}}\037{{xesam:url}}\037]]
+    .. embeddedFormat .. [[\036')" 2>/dev/null]]
+
+  local function handleEmptyPoll()
+    emptyPollCount = emptyPollCount + 1
+    if emptyPollCount >= 2 then clearPlayerState() end
+  end
 
   local started = noctalia.runAsync(cmd, function(r)
     pollInFlight = false
+    if lyricsSource == "external" then return end
     if r.exitCode ~= 0 or not r.stdout or r.stdout == "" then
-      clearPlayerState()
+      handleEmptyPoll()
       return
     end
+    if #r.stdout > 131072 then
+      handleEmptyPoll()
+      return
+    end
+    emptyPollCount = 0
 
     local players = {}
     local fieldSeparator = string.char(31)
     local recordSeparator = string.char(30)
-    for record in (r.stdout .. recordSeparator):gmatch("(.-)" .. recordSeparator) do
+    for _, record in ipairs(splitMetadata(r.stdout, recordSeparator)) do
       if record ~= "" then
-        local parts = {}
-        for field in (record .. fieldSeparator):gmatch("(.-)" .. fieldSeparator) do
-          parts[#parts + 1] = field:gsub("^%s+", ""):gsub("%s+$", "")
+        local parts = splitMetadata(record, fieldSeparator)
+        for index, field in ipairs(parts) do
+          parts[index] = trimMetadataField(field)
+        end
+        for index = 4, 6 do
+          if parts[index] then parts[index] = normalizeMetadataField(parts[index]) end
         end
         local player = {
           instance = parts[1] or "",
@@ -784,7 +1206,7 @@ local function poll()
 
     local selected = selectPlayer(players)
     if not selected then
-      clearPlayerState()
+      handleEmptyPoll()
       return
     end
 
@@ -793,11 +1215,25 @@ local function poll()
     noctalia.state.set("player_name", selected.name)
 
     if selected.title == "" and selected.artist == "" then
-      noctalia.state.set("track", nil)
-      noctalia.state.set("lyrics", nil)
+      emptyTrackCount = emptyTrackCount + 1
       noctalia.state.set("playing", selected.status == "playing")
+      if emptyTrackCount >= 2 then
+        fetchGeneration = fetchGeneration + 1
+        inFlight = nil
+        currentTrack = nil
+        currentEmbeddedLyrics = ""
+        lastTrackKey = ""
+        setLyricsLoading(false)
+        setLyricsStatus("idle")
+        setCurrentTrackOffset(nil)
+        noctalia.state.set("track", nil)
+        noctalia.state.set("lyrics", nil)
+        noctalia.state.set("lyrics_source_used", nil)
+        publishCandidates("")
+      end
       return
     end
+    emptyTrackCount = 0
 
     local playing = selected.status == "playing"
     local t = {
@@ -808,6 +1244,7 @@ local function poll()
       position = selected.position,
       duration = selected.duration,
       playerInstance = selected.instance,
+      playerName = selected.name,
       trackId = selected.trackId,
       mediaUrl = selected.mediaUrl,
     }
@@ -817,10 +1254,14 @@ local function poll()
     local previousArtUrl = currentArtUrl
     currentArtUrl = selected.artUrl
 
-    noctalia.state.set("position", t.position + lyricsOffsetMs * 1000)
-
-    if tk ~= lastTrackKey then
+    local trackChanged = tk ~= lastTrackKey
+    if trackChanged then
       lastTrackKey = tk
+      setCurrentTrackOffset(t)
+    end
+    noctalia.state.set("position", t.position + (lyricsOffsetMs + currentLyricsOffsetMs) * 1000)
+
+    if trackChanged then
       currentCoverUrl = ""
       pendingSourceCoverUrl = ""
       mprisCoverFailed = false
@@ -830,14 +1271,16 @@ local function poll()
       noctalia.state.set("playing", playing)
 
       local cached = cache[tk]
-      if displayMode == "track" then
-        noctalia.state.set("lyrics", nil)
-        noctalia.state.set("lyrics_source_used", nil)
-      elseif cached then
-        noctalia.state.set("lyrics", cached)
+      if cached then
+        inFlight = nil
+        setLyricsLoading(false)
+        publishLyrics(cached)
         noctalia.state.set("lyrics_source_used", "cache")
+        publishCandidates(tk)
       else
+        setLyricsLoading(true)
         noctalia.state.set("lyrics", nil)
+        publishCandidates(tk)
         fetchLyricsNetEase(t, selected.embeddedLyrics)
       end
 
@@ -863,7 +1306,18 @@ end
 local pollElapsedMs = pollIntervalMs
 
 function update()
+  if lyricsLoading and inFlight == nil then setLyricsLoading(false) end
   if lyricsSource == "external" then return end
+  if retryRemainingMs > 0 then
+    retryRemainingMs = retryRemainingMs - updateIntervalMs
+    if retryRemainingMs <= 0 then
+      retryRemainingMs = 0
+      if inFlight == nil and currentTrack and lastTrackKey == retryTrackKey
+        and noctalia.state.get("lyrics") == nil then
+        fetchLyricsNetEase(currentTrack, currentEmbeddedLyrics)
+      end
+    end
+  end
   pollElapsedMs = pollElapsedMs + updateIntervalMs
   if pollElapsedMs >= pollIntervalMs then
     pollElapsedMs = 0
@@ -874,12 +1328,16 @@ end
 
 function onConfigChanged()
   local nextSource = noctalia.getConfig("lyrics_source") or "auto"
+  local nextCandidateMode = noctalia.getConfig("candidate_mode") or "choose"
   local nextUrl = noctalia.getConfig("custom_url") or ""
   local nextField = noctalia.getConfig("custom_json_field") or "syncedLyrics"
   local nextSources = noctalia.getConfig("lyrics_sources") or lyricsSources
   local nextPollInterval = tonumber(noctalia.getConfig("poll_interval_ms")) or 500
   local nextOffset = tonumber(noctalia.getConfig("lyrics_offset_ms")) or 0
-  local nextDisplayMode = noctalia.getConfig("display_mode") or "toggle"
+  local nextFormatPriority = normalizeFormatPriority(noctalia.getConfig("format_priority"))
+  local nextSourceFormatPriority = normalizeSourceFormatPriority(noctalia.getConfig("source_format_priority"))
+  local nextAutoSourceRouting = noctalia.getConfig("auto_source_routing")
+  if nextAutoSourceRouting == nil then nextAutoSourceRouting = true end
   local nextCredentialSignature = table.concat({
     noctalia.getConfig("spotify_sp_dc") or "",
     noctalia.getConfig("spotify_access_token") or "",
@@ -890,62 +1348,151 @@ function onConfigChanged()
     noctalia.getConfig("qishui_token") or "",
     noctalia.getConfig("qishui_api_url") or "",
     noctalia.getConfig("splayer_api_url") or "http://127.0.0.1:25884",
+    noctalia.getConfig("splayer_next_api_url") or "http://127.0.0.1:14558",
     noctalia.getConfig("translation_language") or "zh-Hans",
   }, "\0")
   local nextAllowlist = normalizePatterns(noctalia.getConfig("player_allowlist"))
   local nextBlocklist = normalizePatterns(noctalia.getConfig("player_blocklist"))
-  local sourceChanged = nextSource ~= lyricsSource or nextUrl ~= customUrl or nextField ~= customJsonField
+  local priorityChanged = listSignature(nextFormatPriority) ~= listSignature(formatPriority)
+    or mapSignature(nextSourceFormatPriority) ~= mapSignature(sourceFormatPriority)
+    or nextAutoSourceRouting ~= autoSourceRouting
+  local candidateModeChanged = nextCandidateMode ~= candidateMode
+  local nextOffline = noctalia.getSetting("shell.offline_mode") == true
+  local sourceChanged = nextOffline ~= offlineMode or nextSource ~= lyricsSource or nextUrl ~= customUrl or nextField ~= customJsonField
     or table.concat(nextSources, "\n") ~= table.concat(lyricsSources, "\n")
     or nextCredentialSignature ~= credentialSignature
-    or nextDisplayMode ~= displayMode
+    or priorityChanged or candidateModeChanged
   local playersChanged = table.concat(nextAllowlist, "\n") ~= table.concat(playerAllowlist, "\n")
     or table.concat(nextBlocklist, "\n") ~= table.concat(playerBlocklist, "\n")
+  offlineMode = nextOffline
   lyricsSource = nextSource
+  candidateMode = nextCandidateMode
   customUrl = nextUrl
   customJsonField = nextField
   lyricsSources = nextSources
   pollIntervalMs = math.max(100, nextPollInterval)
   lyricsOffsetMs = nextOffset
-  displayMode = nextDisplayMode
+  formatPriority = nextFormatPriority
+  sourceFormatPriority = nextSourceFormatPriority
+  autoSourceRouting = nextAutoSourceRouting
   credentialSignature = nextCredentialSignature
   playerAllowlist = nextAllowlist
   playerBlocklist = nextBlocklist
-  if playersChanged then
-    currentPlayerInstance = ""
-    fetchGeneration = fetchGeneration + 1
-    inFlight = nil
-    poll()
-  end
-  if sourceChanged and currentTrack and not playersChanged then
+  if sourceChanged then
     fetchGeneration = fetchGeneration + 1
     inFlight = nil
     cache = {}
     sourceCoverCache = {}
+    candidateCache = {}
+    selectedCandidateCache = {}
+    selectedCandidateSourceCache = {}
+    appliedFormatCache = {}
+    appliedSyncCache = {}
+    retryRemainingMs = 0
+    retryFailures = 0
     noctalia.state.set("lyrics", nil)
-    if displayMode ~= "track" then fetchLyricsNetEase(currentTrack, currentEmbeddedLyrics) end
+    noctalia.state.set("lyrics_source_used", nil)
+    publishCandidates(lastTrackKey)
+  end
+  if playersChanged then
+    fetchGeneration = fetchGeneration + 1
+    inFlight = nil
+  end
+  if lyricsSource ~= "external" and (playersChanged or sourceChanged) then
+    -- Let the next completed poll choose a player and re-fetch with the new settings.
+    lastTrackKey = ""
+    poll()
+  elseif sourceChanged then
+    setLyricsLoading(false)
+    setLyricsStatus("waiting")
   end
 end
+
+local function retryLyrics()
+  if not currentTrack or inFlight or lyricsSource == "external" then return end
+  fetchLyricsNetEase(currentTrack, currentEmbeddedLyrics)
+end
+
+local function changeOffset(action)
+  action = tostring(action or "")
+  if action == "reset" then
+    saveTrackOffset(lastTrackKey, 0)
+  elseif action:match("^[+-]%d+$") then
+    saveTrackOffset(lastTrackKey, currentLyricsOffsetMs + tonumber(action))
+  end
+end
+
+local function watchTrackRequest(key, handler)
+  local lastRequest = ""
+  noctalia.state.watch(key, function(request)
+    if type(request) ~= "table" or not currentTrack or request.track_key ~= lastTrackKey then return end
+    local id = tostring(request.request_id or "")
+    if id == "" or id == lastRequest then return end
+    lastRequest = id
+    handler(request.action)
+  end)
+end
+
+watchTrackRequest("lyrics_offset_request", changeOffset)
+watchTrackRequest("lyrics_retry_request", retryLyrics)
+
+local lastCandidateRequest = ""
+noctalia.state.watch("lyrics_candidate_request", function(request)
+  if type(request) ~= "table" or not currentTrack or candidateMode == "best" or inFlight then return end
+  local requestId = tostring(request.request_id or "")
+  if requestId == "" or requestId == lastCandidateRequest then return end
+  lastCandidateRequest = requestId
+  local candidateId = tostring(request.candidate_id or "")
+  local tk = trackKey(currentTrack)
+  if tostring(request.track_key or "") ~= tk then return end
+  if candidateId == "" then
+    inFlight = nil
+    fetchLyricsNetEase(currentTrack, currentEmbeddedLyrics)
+    return
+  end
+  local candidateSource = tostring(request.source or "lrclib")
+  local known = false
+  for _, candidate in ipairs(candidateCache[tk] or {}) do
+    if tostring(candidate.id or "") == candidateId
+      and tostring(candidate.source or "lrclib") == candidateSource then
+      known = true
+      break
+    end
+  end
+  if not known or (candidateId == tostring(selectedCandidateCache[tk] or "")
+      and candidateSource == tostring(selectedCandidateSourceCache[tk] or "")) then
+    return
+  end
+  inFlight = nil
+  fetchLyricsNetEase(currentTrack, currentEmbeddedLyrics, candidateId, candidateSource)
+end)
 
 local function applyPushedLyrics(payload)
   local decoded = noctalia.json.decode(payload or "")
   if type(decoded) == "table" then
     if decoded.track then
       currentTrack = decoded.track
-      lastTrackKey = trackKey({
-        playerInstance = decoded.track.playerInstance or "",
-        trackId = decoded.track.trackId or "",
-        title = decoded.track.title or "",
-        artist = decoded.track.artist or "",
-        album = decoded.track.album or "",
-      })
+      lastTrackKey = trackKey(decoded.track)
+      setCurrentTrackOffset(currentTrack)
       noctalia.state.set("track", decoded.track)
     end
-    if decoded.lines then noctalia.state.set("lyrics", decoded.lines) end
+    local tk = currentTrack and trackKey(currentTrack) or ""
+    candidateCache[tk] = nil
+    selectedCandidateCache[tk] = nil
+    selectedCandidateSourceCache[tk] = nil
+    appliedFormatCache[tk] = nil
+    appliedSyncCache[tk] = nil
+    publishCandidates(tk)
+    if decoded.lines then publishLyrics(decoded.lines) end
     if decoded.lyrics then
       local parsed = parseLRC(decoded.lyrics) or parsePlain(decoded.lyrics)
-      noctalia.state.set("lyrics", parsed)
+      publishLyrics(parsed)
     end
-    if decoded.position ~= nil then noctalia.state.set("position", decoded.position + lyricsOffsetMs * 1000) end
+    setLyricsLoading(false)
+    if decoded.position ~= nil and currentTrack then currentTrack.position = tonumber(decoded.position) or 0 end
+    if decoded.position ~= nil then
+      noctalia.state.set("position", (tonumber(decoded.position) or 0) + (lyricsOffsetMs + currentLyricsOffsetMs) * 1000)
+    end
     if decoded.playing ~= nil then noctalia.state.set("playing", decoded.playing == true) end
     if type(decoded.cover) == "string" and decoded.cover ~= "" then
       if decoded.cover:sub(1, 1) == "/" or decoded.cover:sub(1, 7) == "file://" then
@@ -960,14 +1507,51 @@ local function applyPushedLyrics(payload)
   return false
 end
 
+local function controlPlayer(action, onSuccess)
+  if currentPlayerInstance == "" then return end
+  noctalia.runAsync("playerctl --player " .. shellQuote(currentPlayerInstance) .. " " .. action, function(result)
+    if result.exitCode ~= 0 then return end
+    if onSuccess then onSuccess() end
+    poll()
+  end)
+end
+
 function onIpc(event, payload)
-  if event == "push-lrc" then
-    noctalia.state.set("lyrics", parseLRC(payload or "") or parsePlain(payload or ""))
+  if event == "offset" then
+    changeOffset(payload)
+  elseif event == "retry" then
+    retryLyrics()
+  elseif event == "toggle-playback" then
+    local wasPlaying = noctalia.state.get("playing") == true
+    controlPlayer("play-pause", function()
+      noctalia.state.set("playing", not wasPlaying)
+    end)
+  elseif event == "next" then
+    controlPlayer("next")
+  elseif event == "previous" then
+    controlPlayer("previous")
+  elseif event == "push-lrc" then
+    local tk = currentTrack and trackKey(currentTrack) or ""
+    candidateCache[tk] = nil
+    selectedCandidateCache[tk] = nil
+    selectedCandidateSourceCache[tk] = nil
+    appliedFormatCache[tk] = nil
+    appliedSyncCache[tk] = nil
+    publishCandidates(tk)
+    publishLyrics(parseLRC(payload or "") or parsePlain(payload or ""))
+    setLyricsLoading(false)
   elseif event == "push-json" or event == "push-state" then
     applyPushedLyrics(payload)
   elseif event == "clear" then
+    local tk = currentTrack and trackKey(currentTrack) or ""
+    candidateCache[tk] = nil
+    selectedCandidateCache[tk] = nil
+    selectedCandidateSourceCache[tk] = nil
+    publishCandidates(tk)
     noctalia.state.set("lyrics", nil)
+    setLyricsLoading(false)
+    setLyricsStatus(lyricsSource == "external" and "waiting" or "not_found")
   end
 end
 
-if lyricsSource ~= "external" then poll() end
+if lyricsSource ~= "external" then poll() else setLyricsStatus("waiting") end

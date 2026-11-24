@@ -10,11 +10,14 @@ local MAX_LUA_FILES = 64
 local MAX_SOURCE_BYTES = 512 * 1024
 local MAX_HIDDEN_BYTES = 2 * 1024 * 1024
 local HYPRCTL_TIMEOUT_MS = 5000
+local EXACT_SOURCE_FINGERPRINT = "exact-v1"
 
 local refreshing = false
 local refreshQueued = false
 local refreshGeneration = 0
 local snapshotCompositor = "Hyprland"
+local lastRefreshRequest = nil
+local pendingRefresh = false
 
 local function config(key, fallback)
 	local value = noctalia.getConfig(key)
@@ -194,6 +197,15 @@ local function assignmentLiteral(line, field)
 	if quote ~= '"' and quote ~= "'" then
 		return nil, false
 	end
+	local simpleValue, simpleTail
+	if quote == '"' then
+		simpleValue, simpleTail = literal:match('^"([^"\\]*)"(.*)$')
+	else
+		simpleValue, simpleTail = literal:match("^'([^'\\]*)'(.*)$")
+	end
+	if simpleValue ~= nil then
+		return simpleValue, simpleTail:match("^%s*%.%.") ~= nil
+	end
 
 	local out = {}
 	local escaped = false
@@ -255,6 +267,13 @@ local function generatedCommand(line)
 	local suffix = line:sub(endIndex + 1)
 	local quote = suffix:sub(1, 1)
 	if quote == '"' or quote == "'" then
+		local simpleValue
+		if quote == '"' then
+			simpleValue = suffix:match('^"([^"\\]*)"')
+		else
+			simpleValue = suffix:match("^'([^'\\]*)'")
+		end
+		if simpleValue ~= nil then return simpleValue end
 		local out = {}
 		local escaped = false
 		for index = 2, #suffix do
@@ -281,6 +300,8 @@ local function generatedCommand(line)
 end
 
 local function generatedAction(line)
+	local balanced = line:match("(hl%.dsp%.[%w_%.]+%b())")
+	if balanced ~= nil then return balanced end
 	local startIndex = line:find("hl%.dsp%.")
 	if startIndex == nil then return nil end
 	local quote, escaped, depth, opened = nil, false, 0, false
@@ -303,15 +324,28 @@ local function generatedAction(line)
 	return nil
 end
 
-local function xorByte(left, right)
+local function xorNibbleSlow(left, right)
 	local result, place = 0, 1
-	for _ = 1, 8 do
+	for _ = 1, 4 do
 		if left % 2 ~= right % 2 then result = result + place end
 		left = math.floor(left / 2)
 		right = math.floor(right / 2)
 		place = place * 2
 	end
 	return result
+end
+
+local xorNibbles = {}
+for left = 0, 15 do
+	xorNibbles[left] = {}
+	for right = 0, 15 do
+		xorNibbles[left][right] = xorNibbleSlow(left, right)
+	end
+end
+
+local function xorByte(left, right)
+	return xorNibbles[left % 16][right % 16]
+		+ xorNibbles[math.floor(left / 16)][math.floor(right / 16)] * 16
 end
 
 local xorByteFast = type(bit32) == "table" and type(bit32.bxor) == "function" and bit32.bxor or xorByte
@@ -419,6 +453,7 @@ local function scanLuaSources(rootPath)
 					warnings[#warnings + 1] = "lua_source_truncated"
 				end
 
+				local containsHidden = source:find("-- Keymap hidden ", 1, true) ~= nil
 				local currentCategory = nil
 				local pendingBindCategory = nil
 				local pendingMarkerLine = nil
@@ -427,7 +462,10 @@ local function scanLuaSources(rootPath)
 				local lineNumber = 1
 				while lineNumber <= #lines do
 					local line = lines[lineNumber]
-					local block, blockEnd, candidate = hiddenBlockAt(lines, lineNumber)
+					local block, blockEnd, candidate = nil, lineNumber, false
+					if containsHidden then
+						block, blockEnd, candidate = hiddenBlockAt(lines, lineNumber)
+					end
 					if candidate then
 						if block == nil then
 							warnings[#warnings + 1] = "hidden_block_invalid:" .. path .. ":" .. tostring(lineNumber)
@@ -467,81 +505,88 @@ local function scanLuaSources(rootPath)
 						lineNumber = blockEnd + 1
 					else
 						local bindCategory = line:match(
-						"^%s*%-%-%s*Keymap bind%-category:%s*(.-)%s*$"
-					)
-					local header = line:match("^%s*%-%-%s*%d+%.%s*(.-)%s*$")
-					if bindCategory ~= nil and bindCategory ~= "" then
-						pendingBindCategory = bindCategory
-						pendingMarkerLine = lineNumber
-						pendingMarkerRaw = line
-					elseif header ~= nil and header ~= "" then
-						currentCategory = header
-						appendUnique(headers, headerSeen, header)
-					elseif not line:match("^%s*%-%-") then
-						local modules = requiredModules(line)
-						for _, moduleName in ipairs(modules) do
-							local requiredPath = modulePath(path, moduleName)
-							if requiredPath ~= nil and not queued[requiredPath] and noctalia.fileExists(requiredPath) then
-								queued[requiredPath] = true
-								queue[#queue + 1] = requiredPath
-							end
-						end
-
-						local effectiveCategory = pendingBindCategory or currentCategory
-						if effectiveCategory ~= nil then
-							local description, dynamic = assignmentLiteral(line, "description")
-							if description == nil then
-								description, dynamic = assignmentLiteral(line, "desc")
-							end
-							if description ~= nil and trim(description) ~= "" then
-								if dynamic then
-									local prefixKey = description .. "\0" .. effectiveCategory
-									if not prefixSeen[prefixKey] then
-										prefixSeen[prefixKey] = true
-										prefixes[#prefixes + 1] = {
-											prefix = description,
-											category = effectiveCategory,
-										}
+							"^%s*%-%-%s*Keymap bind%-category:%s*(.-)%s*$"
+						)
+						local header = line:match("^%s*%-%-%s*%d+%.%s*(.-)%s*$")
+						if bindCategory ~= nil and bindCategory ~= "" then
+							pendingBindCategory = bindCategory
+							pendingMarkerLine = lineNumber
+							pendingMarkerRaw = line
+						elseif header ~= nil and header ~= "" then
+							currentCategory = header
+							appendUnique(headers, headerSeen, header)
+						elseif not line:match("^%s*%-%-") then
+							if line:find("require", 1, true) ~= nil then
+								local modules = requiredModules(line)
+								for _, moduleName in ipairs(modules) do
+									local requiredPath = modulePath(path, moduleName)
+									if requiredPath ~= nil and not queued[requiredPath]
+										and noctalia.fileExists(requiredPath) then
+										queued[requiredPath] = true
+										queue[#queue + 1] = requiredPath
 									end
-								elseif exactCategories[description] == nil then
-									exactCategories[description] = effectiveCategory
 								end
-								if keySequences[description] == nil then
-									keySequences[description] = multiKeySequence(line)
+							end
+
+							local effectiveCategory = pendingBindCategory or currentCategory
+							local hasBind = line:find("hl.bind", 1, true) ~= nil
+							if effectiveCategory ~= nil and hasBind then
+								local description, dynamic = assignmentLiteral(line, "description")
+								if description == nil then
+									description, dynamic = assignmentLiteral(line, "desc")
 								end
-								if origins[description] == nil then
+								if description ~= nil and trim(description) ~= "" then
 									local command = generatedCommand(line)
 									local action = generatedAction(line)
-									local rawSnippet = pendingMarkerRaw ~= nil
-										and (pendingMarkerRaw .. "\n" .. line) or line
-									origins[description] = {
-										source = path,
-										line = pendingMarkerLine or lineNumber,
-										start_line = pendingMarkerLine or lineNumber,
-										end_line = lineNumber,
-										managed = path:match("([^/]+)$") == "keymap.lua",
-										raw_snippet = rawSnippet,
-										fingerprint = fingerprint(rawSnippet),
-										action = action,
-										capabilities = {
-											combo = not dynamic,
-											category = not dynamic,
-											description = not dynamic,
-											command = not dynamic and command ~= nil,
-											activation = not dynamic,
-										},
-									}
+									if dynamic then
+										local prefixKey = description .. "\0" .. effectiveCategory
+										if not prefixSeen[prefixKey] then
+											prefixSeen[prefixKey] = true
+											prefixes[#prefixes + 1] = {
+												prefix = description,
+												category = effectiveCategory,
+											}
+										end
+									elseif exactCategories[description] == nil then
+										exactCategories[description] = effectiveCategory
+									end
+									if keySequences[description] == nil then
+										keySequences[description] = multiKeySequence(line)
+									end
+									if origins[description] == nil then
+										local rawSnippet = pendingMarkerRaw ~= nil
+											and (pendingMarkerRaw .. "\n" .. line) or line
+										origins[description] = {
+											source = path,
+											line = pendingMarkerLine or lineNumber,
+											start_line = pendingMarkerLine or lineNumber,
+											end_line = lineNumber,
+											managed = path:match("([^/]+)$") == "keymap.lua",
+											raw_snippet = rawSnippet,
+											-- The writer verifies this complete snippet byte-for-byte at
+											-- the recorded line range. Avoid hashing every bind inside the
+											-- service's tightly budgeted refresh callback.
+											fingerprint = EXACT_SOURCE_FINGERPRINT,
+											action = action,
+											capabilities = {
+												combo = not dynamic,
+												category = not dynamic,
+												description = not dynamic,
+												command = not dynamic and command ~= nil,
+												activation = not dynamic,
+											},
+										}
+									end
+									if commands[description] == nil then commands[description] = command end
+									if actions[description] == nil then actions[description] = action end
 								end
-							if commands[description] == nil then commands[description] = generatedCommand(line) end
-							if actions[description] == nil then actions[description] = generatedAction(line) end
+							end
+							if hasBind then
+								pendingBindCategory = nil
+								pendingMarkerLine = nil
+								pendingMarkerRaw = nil
 							end
 						end
-						if line:find("hl.bind", 1, true) ~= nil then
-							pendingBindCategory = nil
-							pendingMarkerLine = nil
-							pendingMarkerRaw = nil
-						end
-					end
 						lineNumber = lineNumber + 1
 					end
 				end
@@ -597,6 +642,9 @@ local function decodeModifiers(value)
 	return modifiers
 end
 
+-- Display names shared with the Niri and MangoWC services. Keep the three
+-- tables identical so a key reads the same no matter which compositor reports
+-- it.
 local KEY_NAMES = {
 	RETURN = "Enter",
 	SPACE = "Space",
@@ -610,6 +658,29 @@ local KEY_NAMES = {
 	RIGHT = "Right",
 	UP = "Up",
 	DOWN = "Down",
+	EQUAL = "=",
+	MINUS = "-",
+	PLUS = "+",
+	COMMA = ",",
+	PERIOD = ".",
+	SEMICOLON = ";",
+	APOSTROPHE = "'",
+	GRAVE = "`",
+	SLASH = "/",
+	BACKSLASH = "\\",
+	WHEELSCROLLUP = "Scroll Up",
+	WHEELSCROLLDOWN = "Scroll Down",
+	WHEELSCROLLLEFT = "Scroll Left",
+	WHEELSCROLLRIGHT = "Scroll Right",
+	TOUCHPADSCROLLUP = "Touchpad Up",
+	TOUCHPADSCROLLDOWN = "Touchpad Down",
+	TOUCHPADSCROLLLEFT = "Touchpad Left",
+	TOUCHPADSCROLLRIGHT = "Touchpad Right",
+	MOUSELEFT = "Left Click",
+	MOUSERIGHT = "Right Click",
+	MOUSEMIDDLE = "Middle Click",
+	MOUSEFORWARD = "Mouse Forward",
+	MOUSEBACK = "Mouse Back",
 	MOUSE_DOWN = "Scroll Down",
 	MOUSE_UP = "Scroll Up",
 	["MOUSE:272"] = "Left Click",
@@ -655,14 +726,17 @@ local function stableBindId(bind)
 		dispatchIdentity = dispatcher .. ":" .. tostring(bind.arg or "")
 	end
 	local flags = boolFlag(bind.release) .. boolFlag(bind.mouse) .. boolFlag(bind.long_press)
-	local identity = table.concat({
-		tostring(bind.submap or ""),
-		tostring(bind.modmask or 0),
-		tostring(bind.key or ""),
-		flags,
-		dispatchIdentity,
-	}, "|")
-	return "hypr:" .. fingerprint(identity)
+	local submap = tostring(bind.submap or "")
+	local modmask = tostring(bind.modmask or 0)
+	local key = tostring(bind.key or "")
+	return string.format(
+		"hypr:%d:%s%d:%s%d:%s%d:%s%d:%s",
+		#submap, submap,
+		#modmask, modmask,
+		#key, key,
+		#flags, flags,
+		#dispatchIdentity, dispatchIdentity
+	)
 end
 
 -- Hyprland 0.56 can emit invalid JSON for native Lua binds while its plain
@@ -839,9 +913,76 @@ local function mergeSequential(binds)
 	return output
 end
 
+-- Collapse binds that trigger the same action into one row carrying every
+-- key combination (for example "Close window" on Super+W and Alt+F4).
+-- Grouped rows lose edit provenance on purpose: one row cannot be rewritten
+-- to a single source location.
+local function mergeSimilar(binds)
+	local grouped = {}
+	local order = {}
+	for index, bind in ipairs(binds) do
+		local identifiable = tostring(bind.command or "") ~= "" or tostring(bind.action or "") ~= ""
+		if identifiable then
+		local signature = "action:"
+			.. tostring(bind.activation) .. "\0"
+			.. tostring(bind.description) .. "\0"
+			.. tostring(bind.dispatcher) .. "\0" .. tostring(bind.command) .. "\0" .. tostring(bind.action)
+		local group = grouped[signature]
+		if group == nil then
+			group = { first = index, parts = {} }
+			grouped[signature] = group
+			order[#order + 1] = signature
+		end
+		group.parts[#group.parts + 1] = bind
+		end
+	end
+	local mergedAt = {}
+	local swallowed = {}
+	for _, signature in ipairs(order) do
+		local group = grouped[signature]
+		if #group.parts > 1 then
+			local first = group.parts[1]
+			local combos = {}
+			local ids = {}
+			for _, part in ipairs(group.parts) do
+				combos[#combos + 1] = { modifiers = part.modifiers, key = part.key }
+				ids[#ids + 1] = part.id
+			end
+			mergedAt[group.first] = {
+				id = "similar:" .. table.concat(ids, "|"),
+				modifiers = {},
+				key = combos[1].key,
+				combos = combos,
+				description = first.description,
+				dispatcher = first.dispatcher,
+				activation = first.activation == "release" and "release" or "press",
+				command = first.command,
+				action = first.action,
+				capabilities = {
+					combo = false, category = false, description = false,
+					command = false, activation = false,
+				},
+			}
+			for partIndex = 2, #group.parts do
+				swallowed[group.parts[partIndex]] = true
+			end
+		end
+	end
+	local output = {}
+	for index, bind in ipairs(binds) do
+		if mergedAt[index] ~= nil then
+			output[#output + 1] = mergedAt[index]
+		elseif not swallowed[bind] then
+			output[#output + 1] = bind
+		end
+	end
+	return output
+end
+
 local function buildCategories(liveBinds, metadata)
 	local showUndescribed = config("show_undescribed", true) == true
 	local shouldMerge = config("merge_sequential", true) == true
+	local shouldMergeSimilar = config("merge_similar", false) == true
 	local otherName = noctalia.tr("category.other")
 	local undescribedName = noctalia.tr("category.undescribed")
 	local byName = {}
@@ -925,12 +1066,17 @@ local function buildCategories(liveBinds, metadata)
 		categories[#categories + 1] = {
 			id = id,
 			name = name,
-			binds = shouldMerge and mergeSequential(binds) or (function()
-				local output = {}
-				for _, bind in ipairs(binds) do
-					output[#output + 1] = cleanBind(bind)
+			binds = (function()
+				local cleaned
+				if shouldMerge then
+					cleaned = mergeSequential(binds)
+				else
+					cleaned = {}
+					for _, bind in ipairs(binds) do
+						cleaned[#cleaned + 1] = cleanBind(bind)
+					end
 				end
-				return output
+				return shouldMergeSimilar and mergeSimilar(cleaned) or cleaned
 			end)(),
 		}
 	end
@@ -960,6 +1106,7 @@ local function snapshot(status, source, errorCode, categories, total, warnings, 
 	return {
 		status = status,
 		error = errorCode or "",
+		error_detail = "",
 		compositor = snapshotCompositor,
 		source = source,
 		updated_at = updatedAt or "",
@@ -1098,11 +1245,37 @@ function onIpc(event, _payload)
 end
 
 function onConfigChanged()
-	refresh()
+	pendingRefresh = true
 end
 
-noctalia.state.watch(REFRESH_REQUEST_KEY, function(_request)
-	refresh()
+-- The watch callback only records intent and acknowledges the request with a
+-- cheap loading marker: starting hyprctl and scanning Lua sources inside the
+-- 25ms callback slot risks exhausting the budget when other work shares it,
+-- and a budget abort there would leave the snapshot stuck at "loading". The
+-- periodic update tick performs the actual refresh in its own budget slot.
+function update()
+	if pendingRefresh then
+		pendingRefresh = false
+		refresh()
+	end
+end
+
+-- Refresh requests issued before this service loaded are covered by the boot
+-- refresh below; the watcher only reacts to genuinely new counter values,
+-- ignoring host echoes of a value this service already handled.
+lastRefreshRequest = noctalia.state.get(REFRESH_REQUEST_KEY)
+noctalia.state.watch(REFRESH_REQUEST_KEY, function(request)
+	if request ~= lastRefreshRequest then
+		lastRefreshRequest = request
+		pendingRefresh = true
+		-- Acknowledge immediately so the panel leaves its ready state even
+		-- though the refresh itself waits for the update tick.
+		if configuredCompositor() == "hyprland" then
+			local current = noctalia.state.get(SNAPSHOT_KEY)
+			local source = type(current) == "table" and current.source or nil
+			noctalia.state.set(SNAPSHOT_KEY, snapshot("loading", source, "", {}, 0, {}, "", {}))
+		end
+	end
 end)
 
 refresh()

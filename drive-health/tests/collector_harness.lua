@@ -13,7 +13,9 @@ local watchers = {}
 local pendingProbeCallback = nil
 local probeCalls = 0
 local probeAction = nil
-local collectorEnabled = mode == "raw-cache" or mode == "outdated-raw-cache"
+local failNextLaunch = false
+local nextAsyncResult = nil
+local collectorEnabled = mode == "raw-cache" or mode == "outdated-raw-cache" or mode == "nixos" or mode == "scaled-cache-interval" or mode == "unapplied-cache-interval" or mode == "superseded-cache-interval" or mode == "nixos-oncalendar"
 
 local available = {
   lsblk = mode ~= "missing-lsblk",
@@ -26,12 +28,35 @@ local available = {
 
 local rawFixture = {
   schema = 2,
-  collector_version = mode == "outdated-raw-cache" and "0.6.0" or "2.0.0",
+  collector_version = mode == "outdated-raw-cache" and "0.6.0" or "2.0.1",
   collection_id = "fixture-collection-id",
   generated_at_epoch = 1700000000,
   lsblk = { blockdevices = {} },
   smart = {},
 }
+
+if mode == "raw-cache" or mode == "outdated-raw-cache" or mode == "scaled-cache-interval" or mode == "unapplied-cache-interval" or mode == "superseded-cache-interval" or mode == "nixos-oncalendar" then
+  files["/usr/local/libexec/noctalia-drive-health/manage-collector.sh"] = "installed"
+  files["/usr/local/libexec/noctalia-drive-health/collect_raw.sh"] = "installed"
+end
+
+if mode == "scaled-cache-interval" then
+  directories["/etc/systemd/system/noctalia-drive-health.timer.d"] = { "interval.conf" }
+  files["/etc/systemd/system/noctalia-drive-health.timer.d/interval.conf"] = "[Timer]\nOnUnitActiveSec=\nOnBootSec=20s\nOnUnitActiveSec=1440min\n"
+elseif mode == "superseded-cache-interval" then
+  directories["/etc/systemd/system/noctalia-drive-health.timer.d"] = { "interval.conf", "override.conf" }
+  files["/etc/systemd/system/noctalia-drive-health.timer.d/interval.conf"] = "[Timer]\nOnUnitActiveSec=\nOnBootSec=20s\nOnUnitActiveSec=1440min\n"
+  files["/etc/systemd/system/noctalia-drive-health.timer.d/override.conf"] = "[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec=15min\n"
+elseif mode == "nixos-oncalendar" then
+  files["/etc/NIXOS"] = ""
+  files["/etc/systemd/system/noctalia-drive-health.timer"] = "[Timer]\nOnCalendar=*:0/15\n"
+elseif mode == "unapplied-cache-interval" then
+  files["/etc/systemd/system/noctalia-drive-health.timer"] = "[Timer]\nOnBootSec=20s\nOnUnitActiveSec=15min\n"
+end
+
+if mode == "nixos" then
+  files["/etc/NIXOS"] = ""
+end
 
 local function translate(key, substitutions)
   local value = key
@@ -47,21 +72,27 @@ noctalia = {
     if key == "system_collector_enabled" then
       return collectorEnabled
     end
+    if key == "full_smart_refresh_minutes" then
+      return (mode == "scaled-cache-interval" or mode == "unapplied-cache-interval" or mode == "superseded-cache-interval" or mode == "nixos-oncalendar") and 1440 or 15
+    end
     return nil
   end,
   pluginDir = function() return "/mock/plugin" end,
   pluginDataDir = function() return "/mock/plugin-data" end,
   fileInfo = function(path)
-    if (mode == "raw-cache" or mode == "outdated-raw-cache" or mode == "collector-disabled")
+    if (mode == "raw-cache" or mode == "outdated-raw-cache" or mode == "collector-disabled" or mode == "nixos")
         and path:match("raw%.json$") then
       return { isDir = false, mtime = os.time() }
+    end
+    if (mode == "scaled-cache-interval" or mode == "unapplied-cache-interval" or mode == "superseded-cache-interval" or mode == "nixos-oncalendar") and path:match("raw%.json$") then
+      return { isDir = false, mtime = os.time() - 3600 }
     end
     return nil
   end,
   fileExists = function(path) return files[path] ~= nil end,
   listDir = function(path) return directories[path] or {} end,
   readFile = function(path)
-    if (mode == "raw-cache" or mode == "outdated-raw-cache" or mode == "collector-disabled")
+    if (mode == "raw-cache" or mode == "outdated-raw-cache" or mode == "collector-disabled" or mode == "nixos" or mode == "scaled-cache-interval" or mode == "unapplied-cache-interval" or mode == "superseded-cache-interval" or mode == "nixos-oncalendar")
         and path:match("raw%.json$") then
       return "raw-cache"
     end
@@ -70,6 +101,7 @@ noctalia = {
   writeFile = function(path, contents) files[path] = contents return true end,
   log = function(message) table.insert(logs, message) end,
   notify = function(title, body) table.insert(notifications, { title = title, body = body }) end,
+  notifyError = function(title, body) table.insert(notifications, { title = title, body = body, error = true }) end,
   tr = translate,
   formatTime = function(_pattern, _epoch) return "22:13:20" end,
   setUpdateInterval = function(_milliseconds) end,
@@ -91,6 +123,19 @@ noctalia = {
   runAsync = function(command, callback, _timeout)
     launchedCommand = command
     table.insert(launchedCommands, command)
+    if failNextLaunch then
+      failNextLaunch = false
+      return false
+    end
+    if callback == nil then
+      return true
+    end
+    if nextAsyncResult ~= nil then
+      local result = nextAsyncResult
+      nextAsyncResult = nil
+      callback(result)
+      return true
+    end
     if command:match("lsblk=ok") then
       probeCalls = probeCalls + 1
       if probeAction == "pending" then
@@ -142,6 +187,55 @@ source = source:gsub("local function publishError", "function publishError")
 source = source:gsub("([%a_][%w_]*) %+%= ([^\n]+)", "%1 = %1 + %2")
 assert(load(source, "@collector.luau"))()
 
+if mode == "lifecycle" then
+  collectorEnabled = true
+  files["/usr/local/libexec/noctalia-drive-health/collect_raw.sh"] = "installed"
+  files["/usr/local/libexec/noctalia-drive-health/manage-collector.sh"] = "installed"
+  files["/usr/local/libexec/noctalia-drive-health/uninstall-collector.sh"] = "installed"
+  launchedCommands = {}
+
+  onEnable()
+  assert(launchedCommands[1]
+      == "pkexec '/usr/local/libexec/noctalia-drive-health/manage-collector.sh' start",
+    "plugin enable did not start the installed collector")
+
+  onExit(0, "disable")
+  assert(launchedCommands[2]
+      == "pkexec '/usr/local/libexec/noctalia-drive-health/manage-collector.sh' pause",
+    "plugin disable did not pause the installed collector")
+
+  onExit(0, "uninstall")
+  assert(launchedCommands[3]
+      == "pkexec '/usr/local/libexec/noctalia-drive-health/uninstall-collector.sh'",
+    "plugin uninstall did not remove the installed collector")
+
+  files["/usr/local/libexec/noctalia-drive-health/uninstall-collector.sh"] = nil
+  onExit(0, "uninstall")
+  assert(launchedCommands[4]:match("^pkexec /bin/sh %-c ")
+      and launchedCommands[4]:match("/usr/local/libexec/noctalia%-drive%-health")
+      and not launchedCommands[4]:match("/mock/plugin"),
+    "legacy uninstall fallback depends on files removed with the plugin")
+
+  local notificationCount = #notifications
+  failNextLaunch = true
+  onExit(0, "disable")
+  assert(#notifications == notificationCount + 1 and notifications[#notifications].error == true,
+    "detached lifecycle launch failure was not reported")
+
+  nextAsyncResult = { exitCode = 126, stdout = "", stderr = "", timedOut = false }
+  onEnable()
+  assert(#notifications == notificationCount + 2
+      and logs[#logs]:match("privileged_action%.cancelled"),
+    "onEnable authorization cancellation was not reported")
+
+  onExit(0, "reload")
+  onExit(15, "shutdown")
+  assert(#launchedCommands == 6, "reload or shutdown changed the collector service")
+
+  print("collector lifecycle test passed")
+  return
+end
+
 local snapshot = assert(state.collector_snapshot, "collector did not publish an initialization snapshot")
 local dependencies = assert(snapshot.dependencies, "snapshot has no dependency state")
 
@@ -166,14 +260,14 @@ elseif mode == "probe-timeout" then
   return
 elseif mode == "missing-lsblk" then
   assert(dependencies.ready == false and dependencies.blocking == true, "missing lsblk was not blocking")
-  assert(dependencies.install_command == "sudo pacman -S --needed util-linux", "wrong lsblk install command")
+  assert(dependencies.install_command == "pkexec pacman -S --needed --noconfirm util-linux", "wrong lsblk install command")
   assert(launchedCommand == nil, "collector launched without lsblk")
   assert(snapshot.collector_error ~= nil, "blocking dependency did not publish an error")
   print("collector initialization test passed: " .. mode)
   return
 elseif mode == "missing-smartctl" then
   assert(dependencies.ready == false and dependencies.blocking == false, "missing smartctl blocked inventory")
-  assert(dependencies.install_command == "sudo pacman -S --needed smartmontools", "wrong smartctl install command")
+  assert(dependencies.install_command == "pkexec pacman -S --needed --noconfirm smartmontools", "wrong smartctl install command")
   assert(launchedCommand and launchedCommand:match("collect_raw%.sh"), "fallback collector did not launch")
   print("collector initialization test passed: " .. mode)
   return
@@ -181,17 +275,64 @@ elseif mode == "raw-cache" then
   assert(snapshot.source == "system-cache", "raw cache was not normalized")
   assert(snapshot.collection_id == "fixture-collection-id", "raw cache lost its collection ID")
   assert(snapshot.system_collector.status == "healthy"
-    and snapshot.system_collector.version == "2.0.0"
-    and snapshot.system_collector.expected_version == "2.0.0",
+    and snapshot.system_collector.version == "2.0.1"
+    and snapshot.system_collector.expected_version == "2.0.1"
+    and snapshot.system_collector.smart_refresh_minutes == 15,
     "current system collector was not reported healthy")
+  assert(snapshot.system_collector.is_nixos == false and snapshot.system_collector.install_command ~= nil,
+    "non-NixOS system lost its install command")
   assert(not (launchedCommand or ""):match("collect_raw%.sh"), "collector launched despite a fresh raw cache")
+  print("collector initialization test passed: " .. mode)
+  return
+elseif mode == "scaled-cache-interval" then
+  assert(snapshot.source == "system-cache", "scaled cache was not accepted")
+  assert(snapshot.system_collector.status == "healthy", "scaled cache was not reported healthy")
+  assert(snapshot.system_collector.smart_refresh_minutes == 1440, "wrong refresh minutes reported")
+  assert(snapshot.system_collector.applied_smart_refresh_minutes == 1440, "wrong applied refresh minutes reported")
+  assert(not (launchedCommand or ""):match("collect_raw%.sh"), "collector launched despite a valid scaled cache")
+  print("collector initialization test passed: " .. mode)
+  return
+elseif mode == "unapplied-cache-interval" then
+  assert(snapshot.source == "direct", "stale cache was accepted when interval was not applied")
+  assert(snapshot.system_collector.status == "stale", "collector was not reported stale")
+  assert(snapshot.system_collector.smart_refresh_minutes == 1440, "wrong requested refresh minutes")
+  assert(snapshot.system_collector.applied_smart_refresh_minutes == 15, "wrong applied refresh minutes")
+  assert(launchedCommand and launchedCommand:match("collect_raw%.sh"), "fallback collector was not launched when applied cache was stale")
+  print("collector initialization test passed: " .. mode)
+  return
+elseif mode == "superseded-cache-interval" then
+  assert(snapshot.source == "direct", "stale cache was accepted when drop-in was superseded")
+  assert(snapshot.system_collector.status == "stale", "collector was not reported stale")
+  assert(snapshot.system_collector.smart_refresh_minutes == 1440, "wrong requested refresh minutes")
+  assert(snapshot.system_collector.applied_smart_refresh_minutes == 15, "wrong applied refresh minutes")
+  assert(launchedCommand and launchedCommand:match("collect_raw%.sh"), "fallback collector was not launched when drop-in was superseded")
+  print("collector initialization test passed: " .. mode)
+  return
+elseif mode == "nixos-oncalendar" then
+  assert(snapshot.source == "direct", "stale cache was accepted when schedule was unknown")
+  assert(snapshot.system_collector.status == "stale", "collector was not reported stale")
+  assert(snapshot.system_collector.smart_refresh_minutes == 1440, "wrong requested refresh minutes")
+  assert(snapshot.system_collector.applied_smart_refresh_minutes == 15, "wrong applied refresh minutes")
+  assert(launchedCommand and launchedCommand:match("collect_raw%.sh"), "fallback collector was not launched on calendar schedule")
+  print("collector initialization test passed: " .. mode)
+  return
+elseif mode == "nixos" then
+  local collector = snapshot.system_collector
+  assert(collector.is_nixos == true and collector.installed == true,
+    "declarative NixOS collector was not recognised as installed")
+  assert(collector.install_command == nil, "NixOS still offered the imperative install command")
+  assert(collector.nixos_hint == "collector.nixos_hint", "NixOS collector lost its hint")
+  assert(collector.status == "healthy" and collector.version == "2.0.1"
+    and collector.expected_version == "2.0.1",
+    "current declarative NixOS collector was not reported healthy")
+  assert(#notifications == 0, "current declarative NixOS collector produced an upgrade notification")
   print("collector initialization test passed: " .. mode)
   return
 elseif mode == "outdated-raw-cache" then
   assert(snapshot.source == "system-cache", "outdated raw cache was not normalized")
   assert(snapshot.system_collector.status == "upgrade-required"
     and snapshot.system_collector.version == "0.6.0"
-    and snapshot.system_collector.expected_version == "2.0.0",
+    and snapshot.system_collector.expected_version == "2.0.1",
     "older system collector did not request an upgrade")
   assert(not (launchedCommand or ""):match("collect_raw%.sh"), "collector launched despite a fresh raw cache")
   assert(#notifications == 1 and notifications[1].title == "collector.update_title"
@@ -465,6 +606,24 @@ local healthyRaw = assert(normalizeRaw({
 assert(healthyRaw.disks[1].smart_available == true and healthyRaw.disks[1].smart_error == nil,
   "healthy SMART data retained a contradictory error message")
 
+directories["/sys/class/nvme/nvme0"] = { "hwmon0" }
+files["/sys/class/nvme/nvme0/hwmon0/temp1_input"] = "51000\n"
+local liveTemperatureRaw = assert(normalizeRaw({
+  schema = 2, generated_at_epoch = 1700000000,
+  lsblk = { blockdevices = { {
+    name = "nvme0n1", kname = "nvme0n1", path = "/dev/nvme0n1", type = "disk", tran = "nvme",
+    rota = false, size = 1000000000, model = "Live Temperature NVMe", serial = "LIVE1",
+    mountpoints = {}, children = {},
+  } } },
+  smart = { { requested_device = "/dev/nvme0", payload = {
+    smart_status = { passed = true }, temperature = { current = 42 },
+  } } },
+}, "test"))
+assert(liveTemperatureRaw.disks[1].temperature_c == 51
+    and liveTemperatureRaw.disks[1].hotspot_temperature_c == 51
+    and liveTemperatureRaw.disks[1].temperature_source == "sysfs",
+  "fresh sysfs temperature did not override the stale SMART-cache value")
+
 local sleeping = assert(normalizeRaw({
   schema = 2, generated_at_epoch = 1700000000,
   lsblk = { blockdevices = { {
@@ -511,6 +670,7 @@ local oversizedId = assert(normalizeRaw({
 assert(oversizedId.collection_id == nil, "oversized collection ID was preserved")
 
 files["/usr/local/libexec/noctalia-drive-health/collect_raw.sh"] = "installed"
+files["/usr/local/libexec/noctalia-drive-health/manage-collector.sh"] = "installed"
 collectorEnabled = true
 state.collector_snapshot = { summary = {}, system_collector = { status = "healthy" } }
 publishError("fixture failure", { ready = true, blocking = false })

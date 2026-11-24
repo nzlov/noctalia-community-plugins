@@ -5,7 +5,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <sqlite3.h>
+#include "sqlite_reader.h"
 #include <libgen.h>
 #include <ctype.h>
 #include <time.h>
@@ -262,6 +262,7 @@ void scan_steam() {
     const char *steam_roots[] = {
         "/Steam",
         "/.steam/steam",
+        "/.local/share/Steam",
         "/.var/app/com.valvesoftware.Steam/.local/share/Steam",
         NULL
     };
@@ -392,6 +393,77 @@ void scan_steam() {
     free(steamapps_paths);
 }
 
+typedef struct {
+    SqliteTable *t;
+    int col_id;
+    int col_name;
+    int col_slug;
+    int col_runner;
+    int col_installed;
+} LutrisCtx;
+
+void trim_quotes(char *s);
+
+static int lutris_row_cb(void *ctxp, long long rowid, const unsigned char *rec, int reclen) {
+    LutrisCtx *c = ctxp;
+    SqliteRecHeader h;
+    if (!sq_parse_header(rec, reclen, &h)) return 0;
+
+    char id[MAX_STR] = "0";
+    char name[MAX_STR] = "";
+    char slug[MAX_STR] = "";
+    char runner[MAX_STR] = "linux";
+
+    if (c->t->id_is_rowid)
+        snprintf(id, sizeof(id), "%lld", rowid);
+    else if (c->col_id >= 0)
+        sq_col_text(&h, rec, reclen, c->col_id, id, sizeof(id));
+
+    int has_name = sq_col_text(&h, rec, reclen, c->col_name, name, sizeof(name));
+    int has_slug = sq_col_text(&h, rec, reclen, c->col_slug, slug, sizeof(slug));
+
+    if (!has_name || !has_slug) return 0;
+    while (name[0] == ' ' || name[0] == '\t') memmove(name, name + 1, strlen(name));
+    trim_quotes(name);
+    if (!name[0]) return 0;
+    if (game_exists(name)) return 0;
+
+    int has_runner = sq_col_text(&h, rec, reclen, c->col_runner, runner, sizeof(runner));
+    if (!has_runner) strncpy(runner, "linux", sizeof(runner) - 1);
+
+    if (c->col_installed >= 0 && sq_col_int(&h, rec, reclen, c->col_installed) == 0) return 0;
+
+    char cover[MAX_PATH] = "";
+    const char *cover_dirs[] = {
+        "/.local/share/lutris/coverart",
+        "/.var/app/net.lutris.Lutris/data/lutris/coverart",
+        "/.cache/lutris/coverart",
+        NULL
+    };
+
+    for (int cd = 0; cover_dirs[cd]; cd++) {
+        char cover_dir[MAX_PATH];
+        snprintf(cover_dir, sizeof(cover_dir), "%s%s", get_home(), cover_dirs[cd]);
+
+        const char *exts[] = {".jpg", ".png", ".jpeg", NULL};
+        for (int e = 0; exts[e]; e++) {
+            char fp[MAX_PATH];
+            snprintf(fp, sizeof(fp), "%s/%s%s", cover_dir, slug, exts[e]);
+            if (file_exists(fp)) {
+                strncpy(cover, fp, MAX_PATH - 1);
+                break;
+            }
+        }
+        if (cover[0]) break;
+    }
+
+    char run_command[MAX_RUN_CMD];
+    snprintf(run_command, sizeof(run_command), "lutris:rungame/%s", slug);
+
+    add_game(id, name, "lutris", cover, "", run_command, slug);
+    return 0;
+}
+
 void scan_lutris() {
     char db_paths[8][MAX_PATH];
     int num_dbs = 0;
@@ -473,80 +545,61 @@ void scan_lutris() {
 
     if (!chosen_db) return;
 
-    sqlite3 *db;
-    int rc = sqlite3_open_v2(chosen_db, &db, SQLITE_OPEN_READONLY, NULL);
-    if (rc != SQLITE_OK) return;
+    SqliteDb db;
+    if (!sq_open(&db, chosen_db)) return;
 
-    sqlite3_stmt *stmt;
+    struct {
+        const char *name;
+        int require_installed;
+        int filter_installed;
+    } cands[] = {
+        {"games", 1, 1},
+        {"installed_game", 0, 0},
+        {"game", 1, 1},
+        {NULL, 0, 0}
+    };
 
-    const char *query =
-        "SELECT id, name, slug, runner "
-        "FROM games WHERE installed = 1";
+    SqliteTable t;
 
-    rc = sqlite3_prepare_v2(db, query, -1, &stmt, NULL);
+    for (int i = 0; cands[i].name; i++) {
+        memset(&t, 0, sizeof(t));
+        if (!sq_find_table(&db, cands[i].name, &t)) continue;
 
-    if (rc != SQLITE_OK) {
-        const char *alt_queries[] = {
-            "SELECT id, name, slug, runner FROM installed_game",
-            "SELECT id, name, slug, runner FROM game WHERE installed = 1",
-            NULL
-        };
+        int col_id = sq_column_index(&t, "id");
+        int col_name = sq_column_index(&t, "name");
+        int col_slug = sq_column_index(&t, "slug");
+        int col_runner = sq_column_index(&t, "runner");
+        if (col_id < 0 || col_name < 0 || col_slug < 0 || col_runner < 0) continue;
 
-        for (int q = 0; alt_queries[q]; q++) {
-            rc = sqlite3_prepare_v2(db, alt_queries[q], -1, &stmt, NULL);
-            if (rc == SQLITE_OK) break;
-        }
+        int col_installed = sq_column_index(&t, "installed");
+        if (cands[i].require_installed && col_installed < 0) continue;
 
-        if (rc != SQLITE_OK) {
-            sqlite3_close(db);
-            return;
-        }
+        LutrisCtx ctx;
+        ctx.t = &t;
+        ctx.col_id = col_id;
+        ctx.col_name = col_name;
+        ctx.col_slug = col_slug;
+        ctx.col_runner = col_runner;
+        ctx.col_installed = cands[i].filter_installed ? col_installed : -1;
+
+        sq_walk_table(&db, t.rootpage, lutris_row_cb, &ctx);
+        break;
     }
 
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const char *id = (const char *)sqlite3_column_text(stmt, 0);
-        const char *name = (const char *)sqlite3_column_text(stmt, 1);
-        const char *slug = (const char *)sqlite3_column_text(stmt, 2);
-        const char *runner = (const char *)sqlite3_column_text(stmt, 3);
+    sq_close(&db);
+}
 
-        if (!name || !slug) continue;
-        if (game_exists(name)) continue;
-
-        char cover[MAX_PATH] = "";
-        const char *cover_dirs[] = {
-            "/.local/share/lutris/coverart",
-            "/.var/app/net.lutris.Lutris/data/lutris/coverart",
-            "/.cache/lutris/coverart",
-            NULL
-        };
-
-        for (int c = 0; cover_dirs[c]; c++) {
-            char cd[MAX_PATH];
-            snprintf(cd, sizeof(cd), "%s%s", get_home(), cover_dirs[c]);
-
-            const char *exts[] = {".jpg", ".png", ".jpeg", NULL};
-            for (int e = 0; exts[e]; e++) {
-                char fp[MAX_PATH];
-                snprintf(fp, sizeof(fp), "%s/%s%s", cd, slug, exts[e]);
-                if (file_exists(fp)) {
-                    strncpy(cover, fp, MAX_PATH - 1);
-                    break;
-                }
-            }
-            if (cover[0]) break;
-        }
-
-        char run_command[MAX_RUN_CMD];
-        snprintf(run_command, sizeof(run_command), "lutris:rungame/%s", slug);
-
-        if (!id) id = "0";
-        if (!runner) runner = "linux";
-
-        add_game(id, name, "lutris", cover, "", run_command, slug ? slug : "");
+void trim_quotes(char *s) {
+    size_t l = strlen(s);
+    while (l > 0 && (s[l - 1] == ' ' || s[l - 1] == '\t' ||
+                     s[l - 1] == '\n' || s[l - 1] == '\r')) s[--l] = '\0';
+    if (l >= 2 && ((s[0] == '"' && s[l - 1] == '"') ||
+                   (s[0] == '\'' && s[l - 1] == '\''))) {
+        memmove(s, s + 1, l - 2);
+        s[l - 2] = '\0';
+        l -= 2;
+        while (l > 0 && (s[l - 1] == ' ' || s[l - 1] == '\t')) s[--l] = '\0';
     }
-
-    sqlite3_finalize(stmt);
-    sqlite3_close(db);
 }
 
 void scan_lutris_manual_files() {
@@ -569,18 +622,33 @@ void scan_lutris_manual_files() {
         if (!f) continue;
 
         char name[MAX_STR] = "";
+        char file_slug[MAX_STR] = "";
         char line[1024];
         while (fgets(line, sizeof(line), f)) {
-            if (strncmp(line, "name:", 5) == 0) {
-                const char *v = line + 5;
-                while (*v == ' ') v++;
+            const char *k = line;
+            while (*k == ' ' || *k == '\t') k++;
+            if (strncmp(k, "name:", 5) == 0) {
+                const char *v = k + 5;
+                while (*v == ' ' || *v == '\t') v++;
                 size_t l = strlen(v);
-                while (l > 0 && (v[l - 1] == '\n' || v[l - 1] == '\r')) l--;
+                while (l > 0 && (v[l - 1] == '\n' || v[l - 1] == '\r' ||
+                                 v[l - 1] == ' ' || v[l - 1] == '\t')) l--;
                 if (l >= MAX_STR) l = MAX_STR - 1;
                 strncpy(name, v, l);
                 name[l] = '\0';
-                break;
+                trim_quotes(name);
+            } else if (strncmp(k, "slug:", 5) == 0) {
+                const char *v = k + 5;
+                while (*v == ' ' || *v == '\t') v++;
+                size_t l = strlen(v);
+                while (l > 0 && (v[l - 1] == '\n' || v[l - 1] == '\r' ||
+                                 v[l - 1] == ' ' || v[l - 1] == '\t')) l--;
+                if (l >= MAX_STR) l = MAX_STR - 1;
+                strncpy(file_slug, v, l);
+                file_slug[l] = '\0';
+                trim_quotes(file_slug);
             }
+            if (name[0] && file_slug[0]) break;
         }
         fclose(f);
 
@@ -588,10 +656,16 @@ void scan_lutris_manual_files() {
         if (game_exists(name)) continue;
 
         char slug[MAX_STR];
-        for (int si = 0; name[si]; si++) {
-            slug[si] = isalnum((unsigned char)name[si]) ?
-                       tolower((unsigned char)name[si]) : '-';
-            slug[si + 1] = '\0';
+        if (file_slug[0]) {
+            strncpy(slug, file_slug, MAX_STR - 1);
+            slug[MAX_STR - 1] = '\0';
+        } else {
+            size_t wi = 0;
+            for (size_t si = 0; name[si] && wi + 1 < sizeof(slug); si++) {
+                slug[wi++] = isalnum((unsigned char)name[si]) ?
+                             tolower((unsigned char)name[si]) : '-';
+            }
+            slug[wi] = '\0';
         }
 
         char run_command[MAX_RUN_CMD];
@@ -728,14 +802,16 @@ void heroic_scan_sideloaded(const char *config_home) {
                     char *app_name = json_extract_string(obj, "app_name");
                     char *title = json_extract_string(obj, "title");
                     int installed = json_extract_bool(obj, "is_installed");
+                    char *art_square = json_extract_string(obj, "art_square");
                     char *art_cover = json_extract_string(obj, "art_cover");
+                    char *art = (art_square && art_square[0]) ? art_square : art_cover;
                     if (title && installed && !game_exists(title)) {
                         char cover_path[MAX_PATH] = "";
                         char cover_url[MAX_PATH] = "";
-                        if (art_cover && strstr(art_cover, "http")) {
-                            strncpy(cover_url, art_cover, MAX_PATH - 1);
-                        } else if (art_cover) {
-                            strncpy(cover_path, art_cover, MAX_PATH - 1);
+                        if (art && strstr(art, "http")) {
+                            strncpy(cover_url, art, MAX_PATH - 1);
+                        } else if (art) {
+                            strncpy(cover_path, art, MAX_PATH - 1);
                         }
                         char run_command[MAX_RUN_CMD];
                         snprintf(run_command, sizeof(run_command),
@@ -743,7 +819,7 @@ void heroic_scan_sideloaded(const char *config_home) {
                         add_game(app_name ? app_name : "", title, "heroic",
                                  cover_path, cover_url, run_command, "");
                     }
-                    free(app_name); free(title); free(art_cover); free(obj);
+                    free(app_name); free(title); free(art_square); free(art_cover); free(obj);
                     obj_start = NULL;
                 }
             }
@@ -829,10 +905,12 @@ void heroic_load_library_map(const char *path, KVMap *titles, KVMap *covers) {
                         obj[olen] = '\0';
                         char *app_name = json_extract_string(obj, "app_name");
                         char *title = json_extract_string(obj, "title");
+                        char *art_square = json_extract_string(obj, "art_square");
                         char *art_cover = json_extract_string(obj, "art_cover");
+                        char *art = (art_square && art_square[0]) ? art_square : art_cover;
                         if (app_name && title) kv_add(titles, app_name, title);
-                        if (app_name && art_cover) kv_add(covers, app_name, art_cover);
-                        free(app_name); free(title); free(art_cover); free(obj);
+                        if (app_name && art && art[0]) kv_add(covers, app_name, art);
+                        free(app_name); free(title); free(art_square); free(art_cover); free(obj);
                         obj_start = NULL;
                     }
                 }
@@ -858,10 +936,12 @@ void heroic_load_library_map(const char *path, KVMap *titles, KVMap *covers) {
                     obj[olen] = '\0';
                     char *app_name = json_extract_string(obj, "app_name");
                     char *title = json_extract_string(obj, "title");
+                    char *art_square = json_extract_string(obj, "art_square");
                     char *art_cover = json_extract_string(obj, "art_cover");
+                    char *art = (art_square && art_square[0]) ? art_square : art_cover;
                     if (app_name && title) kv_add(titles, app_name, title);
-                    if (app_name && art_cover) kv_add(covers, app_name, art_cover);
-                    free(app_name); free(title); free(art_cover); free(obj);
+                    if (app_name && art && art[0]) kv_add(covers, app_name, art);
+                    free(app_name); free(title); free(art_square); free(art_cover); free(obj);
                     obj_start = NULL;
                 }
             }
@@ -872,8 +952,36 @@ void heroic_load_library_map(const char *path, KVMap *titles, KVMap *covers) {
     free(content);
 }
 
+void heroic_purge_stale_covers() {
+    char dir[MAX_PATH];
+    snprintf(dir, sizeof(dir), "%s/gamelauncher/heroic", get_xdg_cache_home());
+    char tag[MAX_PATH];
+    snprintf(tag, sizeof(tag), "%s/.artv", dir);
+    FILE *f = fopen(tag, "r");
+    if (f) {
+        char v[16] = "";
+        if (fgets(v, sizeof(v), f) && v[0] == '2') { fclose(f); return; }
+        fclose(f);
+    }
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (e->d_name[0] == '.') continue;
+            char fp[MAX_PATH];
+            snprintf(fp, sizeof(fp), "%s/%s", dir, e->d_name);
+            unlink(fp);
+        }
+        closedir(d);
+    }
+    mkdir(dir, 0755);
+    f = fopen(tag, "w");
+    if (f) { fputs("2\n", f); fclose(f); }
+}
+
 void scan_heroic() {
     const char *config_home = get_xdg_config_home();
+    heroic_purge_stale_covers();
     heroic_scan_sideloaded(config_home);
     char installed_ids[MAX_GAMES][64];
     int num_installed = 0;
@@ -987,6 +1095,7 @@ int cache_valid() {
 
     const char *steam_roots[] = {
         "/Steam", "/.steam/steam",
+        "/.local/share/Steam",
         "/.var/app/com.valvesoftware.Steam/.local/share/Steam", NULL
     };
     for (int r = 0; steam_roots[r]; r++) {

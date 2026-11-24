@@ -1,64 +1,116 @@
 local games = {}
-local ready = false
-local binary = noctalia.pluginDir() .. "/gamelauncher"
-local cSource = noctalia.pluginDir() .. "/gamelauncher.c"
+local lastQuery = ""
+local cmdById = {}
 
-local function ensureGames(cb)
-  local function runScan()
-    local ok = noctalia.runAsync(binary .. " --steam --lutris --heroic --force", function(res)
-      if res.exitCode == 0 and res.stdout and #res.stdout > 0 then
-        local parsed, err = noctalia.json.decode(res.stdout)
-        if parsed then
-          games = parsed
-          ready = true
-        end
-      end
-      cb()
-    end)
-    if not ok then cb() end
-  end
-  if ready then
-    cb()
-    return
-  end
-  if not noctalia.fileExists(binary) then
-    local ok = noctalia.runAsync("/usr/bin/cc -o " .. binary .. " " .. cSource .. " -lsqlite3", function(res)
-      if res.exitCode == 0 then
-        runScan()
-      else
-        cb()
-      end
-    end)
-    if not ok then cb() end
-    return
-  end
-  runScan()
+local recent = require("./recent.luau")
+
+local function isRunnerEnabled(runner)
+  local ok, val = pcall(noctalia.getConfig, runner .. "_enabled")
+  if ok and val ~= nil then return val == true or val == "true" end
+  return true
 end
 
-function onQuery(text)
-  if text == "" then
-    launcher.setResults(text, {
-      { id = "hint", title = "Type a game name to search", glyph = "device-gamepad-2" },
-    })
-    return
+local function loadGames()
+  local ok, v = pcall(noctalia.state.get, "games")
+  if ok and type(v) == "table" and #v > 0 then
+    games = v
+    return true
   end
-  ensureGames(function()
-    local lower = text:lower()
-    local results = {}
-    for _, g in ipairs(games) do
-      if g.name:lower():find(lower, 1, true) then
-        local meta = { steam = { glyph = "brand-steam", color = "steam" }, lutris = { glyph = "device-gamepad", color = "warning" }, heroic = { glyph = "app-window", color = "heroic" } }
-        local m = meta[g.runner] or { glyph = "app-window", color = "on_surface" }
-        table.insert(results, {
-          id = g.id,
-          title = g.name,
-          subtitle = "Launch via " .. g.runner,
-          glyph = m.glyph,
-        })
+  local base = noctalia.getenv("XDG_CACHE_HOME")
+  if not base or #base == 0 then
+    local home = noctalia.getenv("HOME") or ""
+    base = home .. "/.cache"
+  end
+  local raw = noctalia.readFile(base .. "/gamelauncher/games.json")
+  if raw then
+    local parsed = noctalia.json.decode(raw)
+    if type(parsed) == "table" and #parsed > 0 then
+      games = parsed
+      return true
+    end
+  end
+  return false
+end
+
+local runnerMeta = {
+  steam = { glyph = "brand-steam", color = "steam" },
+  lutris = { glyph = "device-gamepad", color = "warning" },
+  heroic = { glyph = "app-window", color = "heroic" },
+}
+
+local function makeRow(g, score)
+  local m = runnerMeta[g.runner] or { glyph = "app-window", color = "on_surface" }
+  if g.run_command and #g.run_command > 0 then
+    cmdById[g.id] = g.run_command
+  end
+  local row = {
+    id = g.id,
+    title = g.name,
+    subtitle = "Launch via " .. g.runner,
+    glyph = m.glyph,
+  }
+  if score ~= nil then
+    row.score = score
+  end
+  return row
+end
+
+-- Browse mode (empty query, like web-launcher): list every enabled game.
+local function allRows()
+  local results = {}
+  for _, g in ipairs(games) do
+    if g.name and g.runner and isRunnerEnabled(g.runner) then
+      table.insert(results, makeRow(g))
+    end
+  end
+  table.sort(results, function(a, b)
+    return a.title:lower() < b.title:lower()
+  end)
+  recent.sortByRecent(results)
+  return results
+end
+
+local function filterRows(text)
+  local query = noctalia.string.trim(text)
+  if query == "" then
+    return allRows()
+  end
+  local results = {}
+  for _, g in ipairs(games) do
+    if g.name and g.runner and isRunnerEnabled(g.runner) then
+      local score
+      if noctalia.fuzzyScore then
+        score = noctalia.fuzzyScore(query, g.name)
+      elseif g.name:lower():find(query:lower(), 1, true) then
+        score = 1
+      end
+      if score then
+        table.insert(results, makeRow(g, score))
       end
     end
-    launcher.setResults(text, results)
+  end
+  table.sort(results, function(a, b)
+    return (a.score or 0) > (b.score or 0)
   end)
+  return results
+end
+
+pcall(function()
+  noctalia.state.watch("games", function(v)
+    if type(v) == "table" then
+      games = v
+      launcher.setResults(lastQuery, filterRows(lastQuery))
+    end
+  end)
+end)
+
+function onQuery(text)
+  lastQuery = text
+  if not loadGames() then
+    launcher.setResults(text, {})
+    return
+  end
+  launcher.setResults(text, filterRows(text))
 end
 
 local function isValidProtocol(cmd)
@@ -73,10 +125,30 @@ local function isValidProtocol(cmd)
 end
 
 function onActivate(id)
-  for _, g in ipairs(games) do
-    if g.id == id and g.run_command and #g.run_command > 0 and isValidProtocol(g.run_command) then
-      noctalia.runAsync('xdg-open "' .. g.run_command .. '"')
-      return
+  if id == "" then return end
+  -- Prefer the command captured when the row was built: the games table
+  -- may be stale or unloaded in this VM by activation time.
+  local cmd = cmdById[id]
+  if not cmd then
+    for _, g in ipairs(games) do
+      if g.id == id and g.run_command and #g.run_command > 0 then
+        cmd = g.run_command
+        break
+      end
     end
+  end
+  if not cmd and loadGames() then
+    for _, g in ipairs(games) do
+      if g.id == id and g.run_command and #g.run_command > 0 then
+        cmd = g.run_command
+        break
+      end
+    end
+  end
+  if cmd and isValidProtocol(cmd) then
+    recent.record(id)
+    noctalia.runAsync('xdg-open "' .. cmd .. '"')
+  else
+    noctalia.log("game-launcher: cannot launch id " .. tostring(id))
   end
 end

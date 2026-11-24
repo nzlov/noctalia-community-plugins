@@ -77,10 +77,12 @@ state.snapshot = {
   dependencies = { ready = true },
   system_collector = { enabled = true, installed = true, status = "healthy", version = "1.0.0",
     expected_version = "1.0.0", helper_available = true, authorization_available = true,
-    enable_command = "sudo systemctl enable --now noctalia-drive-health.timer",
-    disable_command = "sudo systemctl disable --now noctalia-drive-health.timer",
-    install_command = "sudo '/mock/plugin/packaging/install-system-collector.sh'",
-    uninstall_command = "sudo '/mock/plugin/packaging/uninstall-system-collector.sh'" },
+    enable_command = "pkexec '/usr/local/libexec/noctalia-drive-health/manage-collector.sh' start",
+    disable_command = "pkexec '/usr/local/libexec/noctalia-drive-health/manage-collector.sh' pause",
+    install_command = "pkexec bash '/mock/plugin/packaging/install-system-collector.sh' --interval-minutes 15",
+    uninstall_command = "pkexec '/usr/local/libexec/noctalia-drive-health/uninstall-collector.sh'",
+    interval_command = "pkexec '/usr/local/libexec/noctalia-drive-health/set-collector-interval.sh' 15",
+    smart_refresh_minutes = 15 },
   summary = { disk_count = 2, ssd_count = 1, hdd_count = 1, smart_available_count = 2,
     ssd_smart_available_count = 1, hottest_drive_temperature_c = 70,
     hottest_drive_name = "Fixture SSD", hottest_ssd_temperature_c = 70,
@@ -165,6 +167,13 @@ local function findNodeWithProp(value, kind, property, expected)
   return nil
 end
 
+local function clickNodeWithProp(value, kind, property, expected)
+  local target = assert(findNodeWithProp(value, kind, property, expected),
+    "could not find " .. kind .. " with " .. property .. "=" .. tostring(expected))
+  assert(type(target.props.onClick) == "function", "matching node has no closure callback")
+  target.props.onClick()
+end
+
 onOpen({})
 assert(rendered ~= nil and not containsText(rendered, "collector.title"),
   "healthy collector consumed panel space")
@@ -180,8 +189,14 @@ assert(containsText(rendered, "collector.settings_title")
   and containsText(rendered, "collector.full_features"),
   "collector settings did not explain Basic and Full SMART capabilities")
 onPauseCollectorClicked()
-assert(terminalCommand == "sudo systemctl disable --now noctalia-drive-health.timer",
-  "collector settings did not expose the explicit service pause command")
+assert(asyncCommand == "pkexec '/usr/local/libexec/noctalia-drive-health/manage-collector.sh' pause",
+  "collector settings did not use the fixed Polkit pause helper")
+assert(terminalCommand == nil, "collector pause opened a terminal")
+assert(containsText(rendered, "privileged_action.authorizing"),
+  "collector pause did not show authorization progress")
+asyncCallback({ exitCode = 126, stdout = "", stderr = "", timedOut = false })
+assert(errors[#errors].body:match("privileged_action.failed"),
+  "cancelled collector pause did not report a useful error")
 terminalCommand = nil
 onOpenPluginSettingsClicked()
 assert(asyncCommand == "noctalia msg settings-open plugins",
@@ -197,6 +212,24 @@ assert(not containsText(rendered, "collector.title") and containsText(rendered, 
 onToggleCollectorSettingsClicked()
 state.snapshot.system_collector.status = "healthy"
 state.snapshot.system_collector.version = "1.0.0"
+watchers.snapshot(state.snapshot)
+state.snapshot.system_collector.is_nixos = true
+state.snapshot.system_collector.nixos_hint = "collector.nixos_hint"
+watchers.snapshot(state.snapshot)
+onToggleCollectorSettingsClicked()
+assert(containsText(rendered, "collector.nixos_hint"), "NixOS collector settings omitted the declarative hint")
+assert(not containsText(rendered, "collector.install") and not containsText(rendered, "collector.upgrade")
+  and not containsText(rendered, "collector.remove"),
+  "NixOS collector settings offered imperative lifecycle buttons")
+onToggleCollectorSettingsClicked()
+state.snapshot.system_collector.status = "upgrade-required"
+watchers.snapshot(state.snapshot)
+assert(containsText(rendered, "collector.nixos_hint") and not containsText(rendered, "collector.upgrade")
+  and not containsText(rendered, "collector.copy_install"),
+  "NixOS collector card offered the imperative upgrade path")
+state.snapshot.system_collector.status = "healthy"
+state.snapshot.system_collector.is_nixos = nil
+state.snapshot.system_collector.nixos_hint = nil
 watchers.snapshot(state.snapshot)
 configValues.system_collector_enabled = false
 state.snapshot.system_collector.enabled = false
@@ -215,7 +248,7 @@ state.snapshot.system_collector.enabled = true
 state.snapshot.system_collector.status = "healthy"
 state.snapshot.system_collector.helper_available = true
 watchers.snapshot(state.snapshot)
-onDrive1Clicked()
+clickNodeWithProp(rendered, "button", "tooltip", "panel.expand")
 assert(containsText(rendered, "self_test.title"), "expanded self-test card did not render")
 assert(containsText(rendered, "metrics.mounted_at /  ·  /home/example"),
   "expanded drive card omitted its mounted folders")
@@ -233,10 +266,10 @@ assert(testProgress.props.progress == 0.37 and testProgress.props.value == nil,
   "running self-test used an invalid progress property")
 assert(containsText(rendered, "history.title"), "expanded history graph did not render")
 assert(containsText(rendered, "preferences.edit"), "drive preference action did not render")
-onDrive1Clicked()
+clickNodeWithProp(rendered, "button", "tooltip", "panel.collapse")
 assert(not containsText(rendered, "self_test.title"), "drive details did not collapse")
 assert(not containsText(rendered, "history.title"), "drive history remained visible after collapse")
-onDrive1Clicked()
+clickNodeWithProp(rendered, "button", "tooltip", "panel.expand")
 state.snapshot.disks[1].self_test_state = "passed"
 state.snapshot.disks[1].self_test_status = "Previous test passed"
 state.snapshot.disks[1].self_test_completion_percent = nil
@@ -356,7 +389,7 @@ watchers.snapshot(state.snapshot)
 assert(containsText(rendered, "alerts.dismiss_all"), "dismiss-all alert action did not render")
 assert(findNodeWithProp(rendered, "button", "tooltip", "alerts.dismiss") ~= nil,
   "per-alert dismiss action did not render")
-onDismissAlert1Clicked()
+clickNodeWithProp(rendered, "button", "tooltip", "alerts.dismiss")
 assert(state.dismiss_alert_request.id == "SERIAL1:temperature",
   "per-alert dismiss action targeted the wrong issue")
 onDismissAllAlertsClicked()
@@ -369,7 +402,7 @@ assert(not containsText(rendered, "alerts.active_title")
     and findNodeWithProp(rendered, "button", "tooltip", "alerts.dismiss") == nil,
   "empty alert state kept an alert card or dismiss controls")
 
-onDrive2Clicked()
+clickNodeWithProp(rendered, "button", "tooltip", "panel.expand")
 assert(containsText(rendered, "metrics.start_stop_count")
   and containsText(rendered, "metrics.load_cycle_count")
   and containsText(rendered, "metrics.interface_crc_errors"),
@@ -383,10 +416,20 @@ onCancelDrivePreferencesClicked()
 
 state.snapshot.dependencies = {
   ready = false, blocking = true, missing_text = "lsblk (util-linux)",
-  install_command = "sudo pacman -S --needed util-linux", package_manager = "pacman", can_install = true,
+  install_command = "pkexec pacman -S --needed --noconfirm util-linux", package_manager = "pacman", can_install = true,
 }
 watchers.snapshot(state.snapshot)
 assert(containsText(rendered, "dependencies.title"), "missing dependency card did not render")
+asyncCommand = nil
+asyncCallback = nil
+terminalCommand = nil
+onInstallDependenciesClicked()
+assert(asyncCommand == "pkexec pacman -S --needed --noconfirm util-linux",
+  "dependency installation did not use Polkit")
+assert(terminalCommand == nil, "dependency installation opened a terminal")
+asyncCallback({ exitCode = 126, stdout = "", stderr = "", timedOut = false })
+assert(errors[#errors].body:match("privileged_action.failed"),
+  "cancelled dependency installation did not report an error")
 
 state.snapshot.dependencies = { ready = true }
 state.snapshot.disks = { state.snapshot.disks[2] }
@@ -400,5 +443,40 @@ assert(not containsText(rendered, "summary.lowest_ssd_life"),
   "HDD-only system rendered the SSD-life summary card")
 assert(countText(rendered, "Fixture HDD") >= 2,
   "HDD-only temperature summary did not identify its drive")
+
+-- Changing the full-SMART schedule uses Polkit in the background, rather than
+-- placing a password-bearing command in a terminal. Keep the panel open so
+-- the in-progress and error states are visible to the user.
+onToggleCollectorSettingsClicked()
+asyncCommand = nil
+asyncCallback = nil
+terminalCommand = nil
+local refreshNonceBeforeInterval = state.refresh_nonce or 0
+onApplyCollectorIntervalClicked()
+assert(asyncCommand == "pkexec '/usr/local/libexec/noctalia-drive-health/set-collector-interval.sh' 15",
+  "collector interval update did not use the Polkit helper")
+assert(terminalCommand == nil, "collector interval update opened a terminal")
+assert(containsText(rendered, "collector.interval_authorizing"),
+  "collector interval authorization progress was not shown")
+local intervalSuccess = assert(asyncCallback, "collector interval callback was not registered")
+intervalSuccess({ exitCode = 0, stdout = "", stderr = "", timedOut = false })
+assert((state.refresh_nonce or 0) == refreshNonceBeforeInterval + 1,
+  "successful collector interval update did not refresh the panel")
+assert(notifications[#notifications].body == "collector.interval_applied",
+  "successful collector interval update did not notify the user")
+
+onApplyCollectorIntervalClicked()
+local intervalCancelled = assert(asyncCallback, "second collector interval callback was not registered")
+intervalCancelled({ exitCode = 126, stdout = "", stderr = "", timedOut = false })
+assert(containsText(rendered, "collector.interval_failed"),
+  "cancelled collector interval authorization did not render an inline result")
+assert(errors[#errors].body == "collector.interval_cancelled",
+  "cancelled collector interval authorization did not notify the user")
+
+onApplyCollectorIntervalClicked()
+local intervalRejected = assert(asyncCallback, "failed collector interval callback was not registered")
+intervalRejected({ exitCode = 1, stdout = "", stderr = "Authentication failed", timedOut = false })
+assert(errors[#errors].body == "Authentication failed",
+  "collector interval authentication failure did not show the returned error")
 
 print("panel rendering tests passed")
